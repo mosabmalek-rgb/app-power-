@@ -35,6 +35,7 @@ import retrofit2.HttpException
 import org.json.JSONObject
 import java.io.File
 import java.io.IOException
+import java.text.ParsePosition
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -629,11 +630,12 @@ class FieldReadingRepository(
                         // silently change the immutable request timestamp.
                         throw PermanentSyncException("تحتاج هذه القراءة القديمة إلى مطابقة مع الخادم قبل إعادة إرسالها.")
                     }
-                    dao.updateReadingSyncState(reading.localId, "syncing", reading.retryCount, null, System.currentTimeMillis())
-                    // Legacy v9 rows keep their old local date. Pin its first upload
-                    // interpretation before network I/O so every later retry is identical.
+                    // Pin before recording the attempt: a process stop between the
+                    // two writes must not turn an untouched legacy row into an
+                    // ambiguous, unpinned in-flight operation.
                     val readingAtUtc = dao.getOrPinReadingAtUtc(reading.localId,
                         reading.readingAtUtc ?: localDateToUtc(reading.readingDate))
+                    dao.updateReadingSyncState(reading.localId, "syncing", reading.retryCount, null, System.currentTimeMillis())
                     val image = reading.photoPath?.let { loadImagePayload(it) ?: throw PermanentSyncException("تعذر العثور على صورة القراءة أو تجاوزت 5 ميغابايت.") }
                     val response = api.createReading(MobileReadingRequest(reading.clientReferenceId, branchId, reading.subscriberId.toLong(), ReadingValuePrecision.normalizeForSync(reading.currentReading, reading.readingValueText)
                         ?: throw PermanentSyncException("القراءة يجب أن تكون رقماً صحيحاً أو تحتوي على منزلة أو منزلتين عشريتين كحد أقصى."), readingAtUtc, if (image == null) "manual" else "photo", reading.isReadingReset, reading.fieldVerified, reading.latitude.takeIf { it != 0.0 }, reading.longitude.takeIf { it != 0.0 }, image?.first, image?.second, reading.notes.ifBlank { null }))
@@ -754,8 +756,15 @@ class FieldReadingRepository(
     }
 
     private fun localDateToUtc(value: String): String {
-        val parsed = SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.US).parse(value) ?: Date()
-        return SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSS'Z'", Locale.US).apply { timeZone = TimeZone.getTimeZone("UTC") }.format(parsed)
+        val formatter = SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.US).apply { isLenient = false }
+        val position = ParsePosition(0)
+        val parsed = formatter.parse(value, position)
+        // Do not normalize impossible dates, accept trailing text, or invent
+        // an instant for an invalid legacy record. Preserve it for review.
+        if (parsed == null || position.index != value.length || formatter.format(parsed) != value) {
+            throw PermanentSyncException("تاريخ القراءة المحلية غير صالح، تحتاج القراءة إلى مراجعة الفني.")
+        }
+        return epochToUtc(parsed.time)
     }
 
     private fun epochToUtc(value: Long): String = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSS'Z'", Locale.US).apply { timeZone = TimeZone.getTimeZone("UTC") }.format(Date(value))

@@ -284,6 +284,28 @@ class FieldReadingSyncConcurrencyTest {
         assertNull(held.readingAtUtc)
     }
 
+    @Test fun invalidUnattemptedLegacyDatesAreHeldWithoutUploadOrInventedInstant() = runBlocking {
+        authenticate()
+        val invalidDates = listOf("2026-11-31 12:00", "2026-11-23 12:00 extra", "invalid")
+        invalidDates.forEachIndexed { index, value ->
+            db.dao().insertPendingReading(PendingReadingEntity(
+                subscriberId = "15", currentReading = 5.0,
+                readingDate = value, notes = "",
+                latitude = 0.0, longitude = 0.0, photoPath = null,
+                status = "pending", clientReferenceId = "$operationKey-invalid-$index",
+                readingValueText = "5.0", readingCycleKey = "cycle-1"
+            ))
+        }
+        val result = withTimeout(15000) { repository(fakeApi()).syncAllData { _, _ -> } }
+        assertTrue(result.exceptionOrNull()?.message.orEmpty(), result.isSuccess)
+        assertEquals(0, calls.get())
+        val held = db.dao().getPendingReadingsWithStatus("needs_review")
+        assertEquals(invalidDates.toSet(), held.map { it.readingDate }.toSet())
+        assertTrue(held.all { it.readingAtUtc == null })
+        assertEquals(invalidDates.indices.map { "$operationKey-invalid-$it" }.toSet(),
+            held.map { it.clientReferenceId }.toSet())
+    }
+
     @Test fun logoutWaitsForActiveUploadAndPreservesUnsentOfflineOutbox() = runBlocking {
         authenticate()
         seedPendingReading()
