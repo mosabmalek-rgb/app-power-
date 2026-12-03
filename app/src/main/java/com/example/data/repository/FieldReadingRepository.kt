@@ -610,6 +610,10 @@ class FieldReadingRepository(
                 refreshSubscribersWithinUploadLock().getOrThrow()
                 val summary = SyncSummary(0, 0, 0)
                 queueSyncEvent(branchId, "sync_cycle", "success", summary)
+                // A previous upload may have been acknowledged before its Delta
+                // refresh failed. Compact those rows only after a verified refresh
+                // and persisted sync event, without posting them again.
+                dao.clearSyncedReadings()
                 return@runCatching summary
             }
             var synced = 0
@@ -697,7 +701,7 @@ class FieldReadingRepository(
             queueSyncEvent(branchId, "sync_cycle", when { needsReview > 0 -> "needs_review"; retryable > 0 -> "partial"; else -> "success" }, summary)
             // Compact only after verified Delta and persisted sync event. Do not
             // announce 100% if the final local cleanup fails.
-            if (synced > 0) dao.clearSyncedReadings()
+            dao.clearSyncedReadings()
             onProgress(100, "اكتملت دورة المزامنة: $synced قراءة ناجحة، $retryable لإعادة المحاولة، $needsReview للمراجعة.")
             summary
         }

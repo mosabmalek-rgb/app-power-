@@ -378,6 +378,12 @@ class FieldReadingSyncConcurrencyTest {
         val confirmed = db.dao().getPendingReadingsWithStatus("synced").single()
         assertEquals(operationKey, confirmed.clientReferenceId)
         assertEquals(1, calls.get())
+
+        failDelta = false
+        val recovered = withTimeout(15000) { repo.syncAllData { _, _ -> } }
+        assertTrue(recovered.exceptionOrNull()?.message.orEmpty(), recovered.isSuccess)
+        assertEquals("previously acknowledged reading must not be posted again", 1, calls.get())
+        assertEquals("successful recovery compacts acknowledged rows", 0, db.dao().anyReadingCount())
     }
 
     @Test fun manualRefreshWaitsForWorkerUploadAndCannotPublishMidFlight() = runBlocking {
