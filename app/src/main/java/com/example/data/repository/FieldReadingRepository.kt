@@ -437,7 +437,12 @@ class FieldReadingRepository(
         val zone = TimeZone.getTimeZone(cycleRange.timeZoneId)
         val startText = SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.US).apply { timeZone = zone }.format(Date(cycleRange.startMillis))
         val endExclusiveText = SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.US).apply { timeZone = zone }.format(Date(cycleRange.endMillis + 1L))
-        val reading = PendingReadingEntity(subscriberId = subscriberId, currentReading = currentReading, readingDate = currentDateTime(), notes = notes, latitude = latitude, longitude = longitude, photoPath = photoPath, status = "pending", isReadingReset = isReadingReset, fieldVerified = fieldVerified, readingValueText = normalizedReadingText, readingCycleKey = cycleKey)
+        val capturedAt = System.currentTimeMillis()
+        val reading = PendingReadingEntity(subscriberId = subscriberId, currentReading = currentReading,
+            readingDate = currentDateTime(capturedAt), readingAtUtc = epochToUtc(capturedAt - capturedAt % 60_000L),
+            createdAt = capturedAt, notes = notes, latitude = latitude, longitude = longitude,
+            photoPath = photoPath, status = "pending", isReadingReset = isReadingReset,
+            fieldVerified = fieldVerified, readingValueText = normalizedReadingText, readingCycleKey = cycleKey)
         if (!dao.insertPendingReadingIfNoReadingInCycle(reading, cycleKey, startText, endExclusiveText)) {
             return@withLock Result.failure(Exception("توجد قراءة محفوظة لهذا المشترك في دورة القراءة الحالية، محلية أو على الخادم."))
         }
@@ -617,10 +622,21 @@ class FieldReadingRepository(
                         currentMobileSessionKey() == originalSession) {
                         "Authenticated scope changed before reading upload"
                     }
+                    if (reading.readingAtUtc == null &&
+                        (reading.retryCount > 0 || reading.lastAttemptAt != null || reading.status != "pending")) {
+                        // A pre-v10 attempt might already have reached the server. Its
+                        // original device timezone was not stored, so a retry could
+                        // silently change the immutable request timestamp.
+                        throw PermanentSyncException("تحتاج هذه القراءة القديمة إلى مطابقة مع الخادم قبل إعادة إرسالها.")
+                    }
                     dao.updateReadingSyncState(reading.localId, "syncing", reading.retryCount, null, System.currentTimeMillis())
+                    // Legacy v9 rows keep their old local date. Pin its first upload
+                    // interpretation before network I/O so every later retry is identical.
+                    val readingAtUtc = dao.getOrPinReadingAtUtc(reading.localId,
+                        reading.readingAtUtc ?: localDateToUtc(reading.readingDate))
                     val image = reading.photoPath?.let { loadImagePayload(it) ?: throw PermanentSyncException("تعذر العثور على صورة القراءة أو تجاوزت 5 ميغابايت.") }
                     val response = api.createReading(MobileReadingRequest(reading.clientReferenceId, branchId, reading.subscriberId.toLong(), ReadingValuePrecision.normalizeForSync(reading.currentReading, reading.readingValueText)
-                        ?: throw PermanentSyncException("القراءة يجب أن تكون رقماً صحيحاً أو تحتوي على منزلة أو منزلتين عشريتين كحد أقصى."), localDateToUtc(reading.readingDate), if (image == null) "manual" else "photo", reading.isReadingReset, reading.fieldVerified, reading.latitude.takeIf { it != 0.0 }, reading.longitude.takeIf { it != 0.0 }, image?.first, image?.second, reading.notes.ifBlank { null }))
+                        ?: throw PermanentSyncException("القراءة يجب أن تكون رقماً صحيحاً أو تحتوي على منزلة أو منزلتين عشريتين كحد أقصى."), readingAtUtc, if (image == null) "manual" else "photo", reading.isReadingReset, reading.fieldVerified, reading.latitude.takeIf { it != 0.0 }, reading.longitude.takeIf { it != 0.0 }, image?.first, image?.second, reading.notes.ifBlank { null }))
                     requireVerifiedCacheScope()
                     check(currentCacheScope() == originalScope &&
                         currentMobileSessionKey() == originalSession) {
@@ -724,7 +740,7 @@ class FieldReadingRepository(
         }
     }
 
-    private fun currentDateTime(): String = SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.US).format(Date())
+    private fun currentDateTime(capturedAt: Long): String = SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.US).format(Date(capturedAt))
 
     private fun loadImagePayload(path: String): Pair<String, String>? {
         val file = File(path)
