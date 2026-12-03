@@ -26,6 +26,7 @@ import com.example.data.api.MobileUser
 import com.example.data.repository.FieldReadingRepository
 import java.lang.reflect.Proxy
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.TimeZone
 import kotlin.coroutines.Continuation
 import kotlin.coroutines.intrinsics.COROUTINE_SUSPENDED
 import kotlin.coroutines.startCoroutine
@@ -77,6 +78,7 @@ class FieldReadingSyncConcurrencyTest {
     @Volatile private var profileForeignIdentity = false
     @Volatile private var profileMovedBranch = false
     private val postedKeys = java.util.Collections.synchronizedList(mutableListOf<String>())
+    private val postedReadingAt = java.util.Collections.synchronizedList(mutableListOf<String>())
 
     private fun authenticate() {
         store.clear()
@@ -99,6 +101,7 @@ class FieldReadingSyncConcurrencyTest {
             "createReading" -> {
                 val request = args!![0] as MobileReadingRequest
                 postedKeys += request.clientOperationId
+                postedReadingAt += request.readingAt
                 val attempt = calls.incrementAndGet()
                 seenUpload.complete(request)
                 if (attempt == 1) {
@@ -235,6 +238,9 @@ class FieldReadingSyncConcurrencyTest {
     }
 
     @Test fun cancelledInFlightReadingKeepsKeyAndCanBeSafelyReplayed() = runBlocking {
+        val originalZone = TimeZone.getDefault()
+        TimeZone.setDefault(TimeZone.getTimeZone("Asia/Gaza"))
+        try {
         authenticate()
         seedPendingReading()
         val api = fakeApi()
@@ -245,14 +251,59 @@ class FieldReadingSyncConcurrencyTest {
         interrupted.cancelAndJoin()
         val retriable = db.dao().getPendingReadingsWithStatus("retryable").single()
         assertEquals(operationKey, retriable.clientReferenceId)
+        assertEquals(postedReadingAt.single(), retriable.readingAtUtc)
         assertEquals(1, calls.get())
 
+        TimeZone.setDefault(TimeZone.getTimeZone("UTC"))
         replyImmediatelyAfterFirst = true
         val recovered = withTimeout(15000) { repo.syncAllData { _, _ -> } }
         assertTrue(recovered.isSuccess)
         assertEquals(2, calls.get())
         assertEquals(listOf(operationKey, operationKey), postedKeys.toList())
+        assertEquals("timezone change must not alter a pinned retry", postedReadingAt[0], postedReadingAt[1])
         assertEquals(0, db.dao().anyReadingCount())
+        } finally {
+            TimeZone.setDefault(originalZone)
+        }
+    }
+
+    @Test fun previouslyAttemptedLegacyReadingIsHeldForReconciliation() = runBlocking {
+        authenticate()
+        db.dao().insertPendingReading(PendingReadingEntity(
+            subscriberId = "15", currentReading = 5.0,
+            readingDate = "2026-11-23 12:00", notes = "",
+            latitude = 0.0, longitude = 0.0, photoPath = null,
+            status = "retryable", retryCount = 1, clientReferenceId = operationKey,
+            readingValueText = "5.0", readingCycleKey = "cycle-1"
+        ))
+        val result = repository(fakeApi()).syncAllData { _, _ -> }
+        assertTrue(result.isSuccess)
+        assertEquals("ambiguous legacy operation must not be resent", 0, calls.get())
+        val held = db.dao().getPendingReadingsWithStatus("needs_review").single()
+        assertEquals(operationKey, held.clientReferenceId)
+        assertNull(held.readingAtUtc)
+    }
+
+    @Test fun invalidUnattemptedLegacyDatesAreHeldWithoutUploadOrInventedInstant() = runBlocking {
+        authenticate()
+        val invalidDates = listOf("2026-11-31 12:00", "2026-11-23 12:00 extra", "invalid")
+        invalidDates.forEachIndexed { index, value ->
+            db.dao().insertPendingReading(PendingReadingEntity(
+                subscriberId = "15", currentReading = 5.0,
+                readingDate = value, notes = "",
+                latitude = 0.0, longitude = 0.0, photoPath = null,
+                status = "pending", clientReferenceId = "$operationKey-invalid-$index",
+                readingValueText = "5.0", readingCycleKey = "cycle-1"
+            ))
+        }
+        val result = withTimeout(15000) { repository(fakeApi()).syncAllData { _, _ -> } }
+        assertTrue(result.exceptionOrNull()?.message.orEmpty(), result.isSuccess)
+        assertEquals(0, calls.get())
+        val held = db.dao().getPendingReadingsWithStatus("needs_review")
+        assertEquals(invalidDates.toSet(), held.map { it.readingDate }.toSet())
+        assertTrue(held.all { it.readingAtUtc == null })
+        assertEquals(invalidDates.indices.map { "$operationKey-invalid-$it" }.toSet(),
+            held.map { it.clientReferenceId }.toSet())
     }
 
     @Test fun logoutWaitsForActiveUploadAndPreservesUnsentOfflineOutbox() = runBlocking {
@@ -327,6 +378,12 @@ class FieldReadingSyncConcurrencyTest {
         val confirmed = db.dao().getPendingReadingsWithStatus("synced").single()
         assertEquals(operationKey, confirmed.clientReferenceId)
         assertEquals(1, calls.get())
+
+        failDelta = false
+        val recovered = withTimeout(15000) { repo.syncAllData { _, _ -> } }
+        assertTrue(recovered.exceptionOrNull()?.message.orEmpty(), recovered.isSuccess)
+        assertEquals("previously acknowledged reading must not be posted again", 1, calls.get())
+        assertEquals("successful recovery compacts acknowledged rows", 0, db.dao().anyReadingCount())
     }
 
     @Test fun manualRefreshWaitsForWorkerUploadAndCannotPublishMidFlight() = runBlocking {

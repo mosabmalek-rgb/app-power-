@@ -35,6 +35,7 @@ import retrofit2.HttpException
 import org.json.JSONObject
 import java.io.File
 import java.io.IOException
+import java.text.ParsePosition
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -437,7 +438,12 @@ class FieldReadingRepository(
         val zone = TimeZone.getTimeZone(cycleRange.timeZoneId)
         val startText = SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.US).apply { timeZone = zone }.format(Date(cycleRange.startMillis))
         val endExclusiveText = SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.US).apply { timeZone = zone }.format(Date(cycleRange.endMillis + 1L))
-        val reading = PendingReadingEntity(subscriberId = subscriberId, currentReading = currentReading, readingDate = currentDateTime(), notes = notes, latitude = latitude, longitude = longitude, photoPath = photoPath, status = "pending", isReadingReset = isReadingReset, fieldVerified = fieldVerified, readingValueText = normalizedReadingText, readingCycleKey = cycleKey)
+        val capturedAt = System.currentTimeMillis()
+        val reading = PendingReadingEntity(subscriberId = subscriberId, currentReading = currentReading,
+            readingDate = currentDateTime(capturedAt), readingAtUtc = epochToUtc(capturedAt - capturedAt % 60_000L),
+            createdAt = capturedAt, notes = notes, latitude = latitude, longitude = longitude,
+            photoPath = photoPath, status = "pending", isReadingReset = isReadingReset,
+            fieldVerified = fieldVerified, readingValueText = normalizedReadingText, readingCycleKey = cycleKey)
         if (!dao.insertPendingReadingIfNoReadingInCycle(reading, cycleKey, startText, endExclusiveText)) {
             return@withLock Result.failure(Exception("توجد قراءة محفوظة لهذا المشترك في دورة القراءة الحالية، محلية أو على الخادم."))
         }
@@ -604,6 +610,10 @@ class FieldReadingRepository(
                 refreshSubscribersWithinUploadLock().getOrThrow()
                 val summary = SyncSummary(0, 0, 0)
                 queueSyncEvent(branchId, "sync_cycle", "success", summary)
+                // A previous upload may have been acknowledged before its Delta
+                // refresh failed. Compact those rows only after a verified refresh
+                // and persisted sync event, without posting them again.
+                dao.clearSyncedReadings()
                 return@runCatching summary
             }
             var synced = 0
@@ -617,10 +627,22 @@ class FieldReadingRepository(
                         currentMobileSessionKey() == originalSession) {
                         "Authenticated scope changed before reading upload"
                     }
+                    if (reading.readingAtUtc == null &&
+                        (reading.retryCount > 0 || reading.lastAttemptAt != null || reading.status != "pending")) {
+                        // A pre-v10 attempt might already have reached the server. Its
+                        // original device timezone was not stored, so a retry could
+                        // silently change the immutable request timestamp.
+                        throw PermanentSyncException("تحتاج هذه القراءة القديمة إلى مطابقة مع الخادم قبل إعادة إرسالها.")
+                    }
+                    // Pin before recording the attempt: a process stop between the
+                    // two writes must not turn an untouched legacy row into an
+                    // ambiguous, unpinned in-flight operation.
+                    val readingAtUtc = dao.getOrPinReadingAtUtc(reading.localId,
+                        reading.readingAtUtc ?: localDateToUtc(reading.readingDate))
                     dao.updateReadingSyncState(reading.localId, "syncing", reading.retryCount, null, System.currentTimeMillis())
                     val image = reading.photoPath?.let { loadImagePayload(it) ?: throw PermanentSyncException("تعذر العثور على صورة القراءة أو تجاوزت 5 ميغابايت.") }
                     val response = api.createReading(MobileReadingRequest(reading.clientReferenceId, branchId, reading.subscriberId.toLong(), ReadingValuePrecision.normalizeForSync(reading.currentReading, reading.readingValueText)
-                        ?: throw PermanentSyncException("القراءة يجب أن تكون رقماً صحيحاً أو تحتوي على منزلة أو منزلتين عشريتين كحد أقصى."), localDateToUtc(reading.readingDate), if (image == null) "manual" else "photo", reading.isReadingReset, reading.fieldVerified, reading.latitude.takeIf { it != 0.0 }, reading.longitude.takeIf { it != 0.0 }, image?.first, image?.second, reading.notes.ifBlank { null }))
+                        ?: throw PermanentSyncException("القراءة يجب أن تكون رقماً صحيحاً أو تحتوي على منزلة أو منزلتين عشريتين كحد أقصى."), readingAtUtc, if (image == null) "manual" else "photo", reading.isReadingReset, reading.fieldVerified, reading.latitude.takeIf { it != 0.0 }, reading.longitude.takeIf { it != 0.0 }, image?.first, image?.second, reading.notes.ifBlank { null }))
                     requireVerifiedCacheScope()
                     check(currentCacheScope() == originalScope &&
                         currentMobileSessionKey() == originalSession) {
@@ -679,7 +701,7 @@ class FieldReadingRepository(
             queueSyncEvent(branchId, "sync_cycle", when { needsReview > 0 -> "needs_review"; retryable > 0 -> "partial"; else -> "success" }, summary)
             // Compact only after verified Delta and persisted sync event. Do not
             // announce 100% if the final local cleanup fails.
-            if (synced > 0) dao.clearSyncedReadings()
+            dao.clearSyncedReadings()
             onProgress(100, "اكتملت دورة المزامنة: $synced قراءة ناجحة، $retryable لإعادة المحاولة، $needsReview للمراجعة.")
             summary
         }
@@ -724,7 +746,7 @@ class FieldReadingRepository(
         }
     }
 
-    private fun currentDateTime(): String = SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.US).format(Date())
+    private fun currentDateTime(capturedAt: Long): String = SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.US).format(Date(capturedAt))
 
     private fun loadImagePayload(path: String): Pair<String, String>? {
         val file = File(path)
@@ -738,8 +760,15 @@ class FieldReadingRepository(
     }
 
     private fun localDateToUtc(value: String): String {
-        val parsed = SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.US).parse(value) ?: Date()
-        return SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSS'Z'", Locale.US).apply { timeZone = TimeZone.getTimeZone("UTC") }.format(parsed)
+        val formatter = SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.US).apply { isLenient = false }
+        val position = ParsePosition(0)
+        val parsed = formatter.parse(value, position)
+        // Do not normalize impossible dates, accept trailing text, or invent
+        // an instant for an invalid legacy record. Preserve it for review.
+        if (parsed == null || position.index != value.length || formatter.format(parsed) != value) {
+            throw PermanentSyncException("تاريخ القراءة المحلية غير صالح، تحتاج القراءة إلى مراجعة الفني.")
+        }
+        return epochToUtc(parsed.time)
     }
 
     private fun epochToUtc(value: Long): String = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSS'Z'", Locale.US).apply { timeZone = TimeZone.getTimeZone("UTC") }.format(Date(value))
