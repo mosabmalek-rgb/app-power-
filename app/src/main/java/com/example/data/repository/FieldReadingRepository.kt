@@ -431,16 +431,15 @@ class FieldReadingRepository(
         if (subscriber.hasReadingInCurrentCycle && subscriber.currentCycleKey == cycleRange.cycleKey) {
             return@withLock Result.failure(Exception("تم تسجيل قراءة لهذا المشترك في دورة القراءة الحالية. حدّث القائمة ولا تسجل قراءة أخرى."))
         }
-        if (System.currentTimeMillis() !in cycleRange.startMillis..cycleRange.endMillis) {
-            return@withLock Result.failure(Exception("انتهت صلاحية نسخة دورة القراءة المحفوظة. اتصل بالإنترنت لتحديث الدورة قبل تسجيل القراءة."))
-        }
+        val capturedAt = System.currentTimeMillis()
+        val uploadAt = com.example.data.ReadingCycleCalculator.captureReadingInstant(cycleRange, capturedAt)
+            ?: return@withLock Result.failure(Exception("انتهت صلاحية نسخة دورة القراءة المحفوظة أو لم تتطابق مع وقت القراءة. اتصل بالإنترنت لتحديث الدورة."))
         val cycleKey = cycleRange.cycleKey ?: return@withLock Result.failure(Exception("تعذر التحقق من هوية دورة القراءة الحالية. اتصل بالإنترنت وحدّث بيانات الدورة قبل تسجيل القراءة."))
         val zone = TimeZone.getTimeZone(cycleRange.timeZoneId)
         val startText = SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.US).apply { timeZone = zone }.format(Date(cycleRange.startMillis))
         val endExclusiveText = SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.US).apply { timeZone = zone }.format(Date(cycleRange.endMillis + 1L))
-        val capturedAt = System.currentTimeMillis()
         val reading = PendingReadingEntity(subscriberId = subscriberId, currentReading = currentReading,
-            readingDate = currentDateTime(capturedAt), readingAtUtc = epochToUtc(capturedAt - capturedAt % 60_000L),
+            readingDate = currentDateTime(capturedAt), readingAtUtc = epochToUtc(uploadAt),
             createdAt = capturedAt, notes = notes, latitude = latitude, longitude = longitude,
             photoPath = photoPath, status = "pending", isReadingReset = isReadingReset,
             fieldVerified = fieldVerified, readingValueText = normalizedReadingText, readingCycleKey = cycleKey)

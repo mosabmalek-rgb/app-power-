@@ -1,5 +1,6 @@
 package com.example.data
 
+import java.text.ParsePosition
 import java.text.SimpleDateFormat
 import java.util.*
 
@@ -50,25 +51,29 @@ object ReadingCycleCalculator {
     }
 
     private fun parseServerInstant(value: String): Long? {
-        val normalized = Regex("""\.(\d+)(?=(Z|[+-]\d{2}:\d{2})$)""").replace(value.trim()) { match ->
+        val text = value.trim()
+        // The server sends an explicit UTC offset; reject partial dates,
+        // trailing input and missing offsets before attempting to parse.
+        if (!Regex("""\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2})""").matches(text)) return null
+        val normalized = Regex("""\.(\d+)(?=(Z|[+-]\d{2}:\d{2})$)""").replace(text) { match ->
             "." + match.groupValues[1].padEnd(3, '0').take(3)
         }
-        val patterns = listOf(
-            "yyyy-MM-dd'T'HH:mm:ss.SSSXXX",
-            "yyyy-MM-dd'T'HH:mm:ssXXX",
-            "yyyy-MM-dd'T'HH:mm:ss.SSS'Z'",
-            "yyyy-MM-dd'T'HH:mm:ss'Z'"
-        )
-        for (pattern in patterns) {
-            val parsed = runCatching {
-                SimpleDateFormat(pattern, Locale.US).apply {
-                    isLenient = false
-                    timeZone = TimeZone.getTimeZone("UTC")
-                }.parse(normalized)
-            }.getOrNull()
-            if (parsed != null) return parsed.time
+        val pattern = if (normalized.contains('.')) "yyyy-MM-dd'T'HH:mm:ss.SSSXXX" else "yyyy-MM-dd'T'HH:mm:ssXXX"
+        val formatter = SimpleDateFormat(pattern, Locale.US).apply {
+            isLenient = false
+            timeZone = TimeZone.getTimeZone("UTC")
         }
-        return null
+        val position = ParsePosition(0)
+        val parsed = formatter.parse(normalized, position) ?: return null
+        return parsed.time.takeIf { position.index == normalized.length }
+    }
+
+    // Keep the existing minute precision, but never persist an upload instant
+    // outside the authoritative cycle (including a sub-minute cycle boundary).
+    fun captureReadingInstant(cycle: CycleDateRange, capturedAt: Long): Long? {
+        if (capturedAt < 0L || capturedAt !in cycle.startMillis..cycle.endMillis) return null
+        val uploadAt = capturedAt - capturedAt % 60_000L
+        return uploadAt.takeIf { it in cycle.startMillis..cycle.endMillis }
     }
 
     fun fromServerBounds(

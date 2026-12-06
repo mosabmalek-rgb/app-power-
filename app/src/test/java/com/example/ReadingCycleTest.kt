@@ -3,6 +3,7 @@ package com.example
 import com.example.data.ReadingCycleCalculator
 import com.example.data.ReadingCycleType
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.text.SimpleDateFormat
@@ -57,6 +58,39 @@ class ReadingCycleTest {
         val saturday = sdf.parse("2026-10-03")!! // Saturday
         val range = ReadingCycleCalculator.calculateCurrentCycleRange(ReadingCycleType.WEEKLY, weeklyStartDay = Calendar.SATURDAY, referenceDate = saturday)
         assertTrue(range.labelAr.contains("السبت"))
+    }
+
+    @Test
+    fun rejectsMalformedServerCycleBoundsWithoutInventingAnInstant() {
+        val invalid = listOf(
+            "2026-10-29T22:00:00Z extra",
+            "2026-10-29T22:00:00",
+            "2026-02-30T22:00:00Z",
+            "2026-10-29T22:00:00+00:00junk",
+            "2026-10-29T22:00:00+00:99"
+        )
+        for (start in invalid) {
+            assertNull(start, ReadingCycleCalculator.fromServerBounds(
+                ReadingCycleType.MONTHLY, "cycle", start, "2026-11-29T22:00:00Z", "test", "Asia/Gaza"
+            ))
+        }
+        assertNull(ReadingCycleCalculator.fromServerBounds(
+            ReadingCycleType.MONTHLY, "cycle", "2026-10-29T22:00:00Z",
+            "2026-11-29T22:00:00Z extra", "test", "Asia/Gaza"
+        ))
+    }
+
+    @Test
+    fun captureUsesOneInstantAndRetainsMinutePrecisionInsideCycle() {
+        val cycle = com.example.data.CycleDateRange(
+            ReadingCycleType.MONTHLY, 60_000L, 119_999L, "test", "test",
+            cycleKey = "cycle"
+        )
+        assertNull(ReadingCycleCalculator.captureReadingInstant(cycle, 59_999L))
+        assertEquals(60_000L, ReadingCycleCalculator.captureReadingInstant(cycle, 60_000L))
+        assertEquals(60_000L, ReadingCycleCalculator.captureReadingInstant(cycle, 119_999L))
+        assertNull(ReadingCycleCalculator.captureReadingInstant(cycle, 120_000L))
+        assertNull(ReadingCycleCalculator.captureReadingInstant(cycle.copy(startMillis = 60_001L), 60_001L))
     }
 
     @Test
