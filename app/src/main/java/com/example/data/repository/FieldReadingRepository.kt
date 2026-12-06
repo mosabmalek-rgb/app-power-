@@ -425,6 +425,16 @@ class FieldReadingRepository(
             requireVerifiedCacheScope()
         }.exceptionOrNull()?.let { return@withLock Result.failure(it) }
         val subscriber = dao.getSubscriberById(subscriberId) ?: return@withLock Result.failure(Exception("لم يتم العثور على بيانات هذا المشترك على الجهاز."))
+        val savedCycle = getSavedCycleRange()
+        // Configuration can advance before Delta publishes the matching snapshot.
+        // Do not use a stale UI range or a subscriber from an older cycle.
+        if (cycleRange.cycleKey.isNullOrBlank() || savedCycle == null ||
+            savedCycle.cycleKey != cycleRange.cycleKey ||
+            savedCycle.startMillis != cycleRange.startMillis ||
+            savedCycle.endMillis != cycleRange.endMillis ||
+            subscriber.currentCycleKey != cycleRange.cycleKey) {
+            return@withLock Result.failure(Exception("بيانات دورة القراءة غير متطابقة مع قائمة المشتركين. حدّث القائمة قبل تسجيل القراءة."))
+        }
         val normalizedReadingText = ReadingValuePrecision.normalizeForSync(currentReading, readingValueText)
             ?: return@withLock Result.failure(Exception("القراءة يجب أن تكون رقماً صحيحاً أو تحتوي على منزلة أو منزلتين عشريتين كحد أقصى."))
         if (!isReadingReset && currentReading < subscriber.lastReading) return@withLock Result.failure(Exception("القراءة الحالية يجب أن تكون أكبر من أو تساوي القراءة السابقة."))

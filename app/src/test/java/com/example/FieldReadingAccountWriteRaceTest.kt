@@ -7,6 +7,7 @@ import androidx.test.core.app.ApplicationProvider
 import com.example.data.CycleDateRange
 import com.example.data.FieldReadingDatabase
 import com.example.data.PendingReadingEntity
+import com.example.data.SubscriberEntity
 import com.example.data.ReadingCycleType
 import com.example.data.api.MobileSessionResponse
 import com.example.data.api.MobileSessionStore
@@ -86,6 +87,37 @@ class FieldReadingAccountWriteRaceTest {
         } finally {
             if (lock.isLocked) lock.unlock()
         }
+    }
+
+    @Test fun staleSubscriberCycleAndStaleScreenRangeCannotCreateReading() = runBlocking {
+        authorize()
+        val repo = FieldReadingRepository(context, db.dao(), store)
+        val now = System.currentTimeMillis()
+        val start = now - 86_400_000L
+        val end = now + 86_400_000L
+        val current = CycleDateRange(ReadingCycleType.MONTHLY, start, end, "test", "test", cycleKey = "cycle-current")
+        prefs.edit().putString("server_cycle_key", "cycle-current")
+            .putLong("server_cycle_start", start).putLong("server_cycle_end", end)
+            .putString("reading_cycle_type", "MONTHLY").commit()
+        val row = SubscriberEntity(
+            id = "15", refNumber = "S15", name = "Local", phone = "", address = "",
+            branchId = "7", lastReading = 5.0, lastReadingDate = "", balance = 0.0,
+            currentCycleKey = "cycle-old"
+        )
+        db.dao().insertSubscribers(listOf(row))
+        suspend fun save(range: CycleDateRange) = repo.saveReading(
+            "15", 9.0, "", 0.0, 0.0, null, false, range
+        )
+        assertTrue(save(current).isFailure)
+        assertEquals(0, db.dao().anyReadingCount())
+        db.dao().insertSubscribers(listOf(row.copy(currentCycleKey = "cycle-current")))
+        assertTrue(save(current.copy(cycleKey = "cycle-old")).isFailure)
+        assertTrue(save(current.copy(endMillis = end + 60_000L)).isFailure)
+        assertEquals(0, db.dao().anyReadingCount())
+        assertTrue(save(current).isSuccess)
+        assertEquals("cycle-current", db.dao().getPendingReadingsWithStatus("pending").single().readingCycleKey)
+        assertTrue(save(current).isFailure)
+        assertEquals(1, db.dao().anyReadingCount())
     }
 
     @Test fun pendingReadingCannotBeInsertedAfterSessionRevokedWhileWaitingForAccountLock() = runBlocking {
