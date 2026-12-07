@@ -50,7 +50,7 @@ object ReadingCycleCalculator {
         } else resolved
     }
 
-    private fun parseServerInstant(value: String): Long? {
+    private fun parseServerInstant(value: String, roundStartUp: Boolean): Long? {
         val text = value.trim()
         // The server sends an explicit UTC offset; reject partial dates,
         // trailing input and missing offsets before attempting to parse.
@@ -65,7 +65,13 @@ object ReadingCycleCalculator {
         }
         val position = ParsePosition(0)
         val parsed = formatter.parse(normalized, position) ?: return null
-        return parsed.time.takeIf { position.index == normalized.length }
+        if (position.index != normalized.length) return null
+        // The stored cycle has millisecond precision. Round the inclusive
+        // lower bound inward (ceil) and the upper bound inward (floor).
+        // Truncating both would admit an instant before a fractional start.
+        val fraction = text.substringAfter('.', "").takeWhile { it in '0'..'9' }
+        val hasSubMillisecondRemainder = fraction.drop(3).any { it != '0' }
+        return if (roundStartUp && hasSubMillisecondRemainder) parsed.time + 1L else parsed.time
     }
 
     // Keep the existing minute precision, but never persist an upload instant
@@ -84,8 +90,8 @@ object ReadingCycleCalculator {
         label: String,
         timeZoneId: String
     ): CycleDateRange? {
-        val start = parseServerInstant(startAt) ?: return null
-        val end = parseServerInstant(endAt) ?: return null
+        val start = parseServerInstant(startAt, roundStartUp = true) ?: return null
+        val end = parseServerInstant(endAt, roundStartUp = false) ?: return null
         if (cycleKey.isBlank() || start >= end) return null
         val display = label.ifBlank { cycleKey }
         return CycleDateRange(
@@ -270,7 +276,7 @@ object ReadingCycleCalculator {
     fun parseDateToTimestamp(dateStr: String?, timeZoneId: String = "Asia/Gaza"): Long? {
         if (dateStr.isNullOrBlank()) return null
         val value = dateStr.trim()
-        if (value.contains('T')) return parseServerInstant(value)
+        if (value.contains('T')) return parseServerInstant(value, roundStartUp = false)
         val zone = safeTimeZone(timeZoneId)
         val patterns = if (value.length >= 19) {
             listOf("yyyy-MM-dd HH:mm:ss", "yyyy-MM-dd HH:mm", "yyyy-MM-dd")

@@ -94,6 +94,33 @@ class ReadingCycleTest {
     }
 
     @Test
+    fun subMillisecondBoundsAreRoundedInwardAndNeverAdmitAnEarlierMinute() {
+        val exact = ReadingCycleCalculator.fromServerBounds(
+            ReadingCycleType.MONTHLY, "cycle",
+            "2026-12-07T08:00:00.000000Z", "2026-12-07T08:02:00.000000Z", "test", "UTC"
+        )!!
+        val rounded = ReadingCycleCalculator.fromServerBounds(
+            ReadingCycleType.MONTHLY, "cycle",
+            "2026-12-07T10:00:00.000001+02:00", "2026-12-07T10:02:00.000999+02:00", "test", "Asia/Gaza"
+        )!!
+        assertEquals(exact.startMillis + 1L, rounded.startMillis)
+        assertEquals(exact.endMillis, rounded.endMillis)
+        assertNull(ReadingCycleCalculator.captureReadingInstant(rounded, exact.startMillis))
+        assertNull(ReadingCycleCalculator.captureReadingInstant(rounded, exact.startMillis + 1L))
+        assertEquals(exact.startMillis + 60_000L, ReadingCycleCalculator.captureReadingInstant(rounded, exact.startMillis + 60_000L))
+        assertEquals(exact.endMillis, ReadingCycleCalculator.captureReadingInstant(rounded, exact.endMillis))
+        assertNull(ReadingCycleCalculator.captureReadingInstant(rounded, exact.endMillis + 1L))
+    }
+
+    @Test
+    fun rejectsSubMillisecondRangeWithoutRepresentableInstant() {
+        assertNull(ReadingCycleCalculator.fromServerBounds(
+            ReadingCycleType.MONTHLY, "cycle",
+            "2026-12-07T08:00:00.000001Z", "2026-12-07T08:00:00.000999Z", "test", "UTC"
+        ))
+    }
+
+    @Test
     fun serverCycleBoundsPreserveCanonicalIdentityAndTimezone() {
         val range = ReadingCycleCalculator.fromServerBounds(
             ReadingCycleType.MONTHLY, "MONTHLY:2026-10-30",
