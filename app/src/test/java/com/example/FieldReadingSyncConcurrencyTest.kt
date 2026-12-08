@@ -204,6 +204,66 @@ class FieldReadingSyncConcurrencyTest {
         ))
     }
 
+    // Exercise the production Room query and @Transaction, not a mock DAO.
+    @Test fun legacyFinalMinuteBlocksDuplicateInRoom() = runBlocking {
+        val dao = db.dao()
+        val cycle = com.example.data.ReadingCycleCalculator.fromServerBounds(
+            com.example.data.ReadingCycleType.MONTHLY, "cycle-test",
+            "2026-12-07T08:09:00Z", "2026-12-07T08:10:30.000001Z", "test", "UTC"
+        )!!
+        val (start, end) = com.example.data.ReadingCycleCalculator.legacyDuplicateSearchBounds(cycle)
+        assertEquals("2026-12-07 08:09", start)
+        assertEquals("2026-12-07 08:11", end)
+        fun reading(subscriber: String, date: String, key: String?, status: String = "pending") =
+            PendingReadingEntity(subscriberId = subscriber, currentReading = 5.0,
+                readingDate = date, notes = "", latitude = 0.0, longitude = 0.0,
+                photoPath = null, status = status, readingCycleKey = key)
+        // Existing local readings must block regardless of sync status.
+        for (status in listOf("pending", "syncing", "retryable", "needs_review", "synced")) {
+            val id = "legacy-$status"
+            val original = reading(id, "2026-12-07 08:10", null, status)
+            dao.insertPendingReading(original)
+            assertFalse(status, dao.insertPendingReadingIfNoReadingInCycle(
+                reading(id, "2026-12-07 08:09", "cycle-test"), "cycle-test", start, end))
+            val remaining = dao.getReadingsForSubscriber(id)
+            assertEquals(1, remaining.size)
+            assertEquals(original.clientReferenceId, remaining.single().clientReferenceId)
+            assertEquals(status, remaining.single().status)
+        }
+        // Adjacent cycle or another subscriber does not block a valid insert.
+        dao.insertPendingReading(reading("adjacent", "2026-12-07 08:11", null))
+        dao.insertPendingReading(reading("adjacent", "2026-12-07 08:10", "other-cycle"))
+        assertTrue(dao.insertPendingReadingIfNoReadingInCycle(
+            reading("adjacent", "2026-12-07 08:10", "cycle-test"), "cycle-test", start, end))
+        assertEquals(3, dao.getReadingsForSubscriber("adjacent").size)
+        assertTrue(dao.insertPendingReadingIfNoReadingInCycle(
+            reading("unrelated", "2026-12-07 08:10", "cycle-test"), "cycle-test", start, end))
+    }
+
+    @Test fun competingRoomTransactionsAllowOnlyOneReadingPerCycle() = runBlocking {
+        val dao = db.dao()
+        val first = PendingReadingEntity(subscriberId = "race", currentReading = 5.0,
+            readingDate = "2026-12-07 08:10", notes = "", latitude = 0.0, longitude = 0.0,
+            photoPath = null, status = "pending", readingCycleKey = "cycle-test")
+        val second = first.copy(currentReading = 6.0, clientReferenceId = "second-operation")
+        val start = "2026-12-07 08:09"
+        val end = "2026-12-07 08:11"
+        val gate = CompletableDeferred<Unit>()
+        val a = async(kotlinx.coroutines.Dispatchers.Default) {
+            gate.await()
+            dao.insertPendingReadingIfNoReadingInCycle(first, "cycle-test", start, end)
+        }
+        val b = async(kotlinx.coroutines.Dispatchers.Default) {
+            gate.await()
+            dao.insertPendingReadingIfNoReadingInCycle(second, "cycle-test", start, end)
+        }
+        gate.complete(Unit)
+        val results = withTimeout(15000) { listOf(a.await(), b.await()) }
+        assertEquals(1, results.count { it })
+        val saved = dao.getReadingsForSubscriber("race").single()
+        assertEquals(if (results[0]) first.clientReferenceId else second.clientReferenceId, saved.clientReferenceId)
+    }
+
     @After fun close() {
         heldAck.complete(MobileReadingResponse(100L, "accepted", null, false))
         store.clear()
