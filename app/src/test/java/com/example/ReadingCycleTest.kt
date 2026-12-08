@@ -121,6 +121,27 @@ class ReadingCycleTest {
     }
 
     @Test
+    fun legacyReadingDatesRequireCompleteValidInput() {
+        val cycle = ReadingCycleCalculator.fromServerBounds(
+            ReadingCycleType.MONTHLY, "cycle",
+            "2026-12-01T00:00:00Z", "2026-12-31T23:59:59.999Z", "test", "UTC"
+        )!!
+        val invalid = listOf(
+            "2026-12-07 garbage", "2026-12-07 25:00",
+            "2026-12-07 08:10:99", "2026-12-07 08:10:00junk",
+            "2026-12-07 08:10:00.123", "2026-02-30", "2026-12-7"
+        )
+        for (value in invalid) {
+            assertNull(value, ReadingCycleCalculator.parseDateToTimestamp(value, "UTC"))
+            assertTrue(value, !ReadingCycleCalculator.isDateInCycle(value, cycle))
+        }
+        assertEquals(1796601600000L, ReadingCycleCalculator.parseDateToTimestamp("2026-12-07", "UTC"))
+        assertEquals(1796631000000L, ReadingCycleCalculator.parseDateToTimestamp("2026-12-07 08:10", "UTC"))
+        assertEquals(1796631059000L, ReadingCycleCalculator.parseDateToTimestamp("2026-12-07 08:10:59", "UTC"))
+        assertTrue(ReadingCycleCalculator.isDateInCycle("2026-12-07 08:10:59", cycle))
+    }
+
+    @Test
     fun serverCycleBoundsPreserveCanonicalIdentityAndTimezone() {
         val range = ReadingCycleCalculator.fromServerBounds(
             ReadingCycleType.MONTHLY, "MONTHLY:2026-10-30",

@@ -278,23 +278,21 @@ object ReadingCycleCalculator {
         val value = dateStr.trim()
         if (value.contains('T')) return parseServerInstant(value, roundStartUp = false)
         val zone = safeTimeZone(timeZoneId)
-        val patterns = if (value.length >= 19) {
-            listOf("yyyy-MM-dd HH:mm:ss", "yyyy-MM-dd HH:mm", "yyyy-MM-dd")
-        } else if (value.length >= 16) {
-            listOf("yyyy-MM-dd HH:mm", "yyyy-MM-dd")
-        } else {
-            listOf("yyyy-MM-dd", "yyyy-MM-dd HH:mm")
+        // Legacy dates have three supported shapes. A malformed time must
+        // never fall back to a shorter date prefix and classify a reading.
+        val pattern = when {
+            Regex("""\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}""").matches(value) -> "yyyy-MM-dd HH:mm:ss"
+            Regex("""\d{4}-\d{2}-\d{2} \d{2}:\d{2}""").matches(value) -> "yyyy-MM-dd HH:mm"
+            Regex("""\d{4}-\d{2}-\d{2}""").matches(value) -> "yyyy-MM-dd"
+            else -> return null
         }
-        for (pattern in patterns) {
-            val parsed = runCatching {
-                SimpleDateFormat(pattern, Locale.US).apply {
-                    isLenient = false
-                    timeZone = zone
-                }.parse(value)
-            }.getOrNull()
-            if (parsed != null) return parsed.time
+        val formatter = SimpleDateFormat(pattern, Locale.US).apply {
+            isLenient = false
+            timeZone = zone
         }
-        return null
+        val position = ParsePosition(0)
+        val parsed = formatter.parse(value, position) ?: return null
+        return parsed.time.takeIf { position.index == value.length }
     }
 
     fun isDateInCycle(dateStr: String?, cycleRange: CycleDateRange): Boolean {
