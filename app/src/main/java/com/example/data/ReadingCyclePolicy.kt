@@ -82,6 +82,19 @@ object ReadingCycleCalculator {
         return uploadAt.takeIf { it in cycle.startMillis..cycle.endMillis }
     }
 
+    // Legacy outbox timestamps are minute-local strings without a cycle key.
+    // Search conservatively from the starting minute, through the entire
+    // inclusive ending minute. Formatting endMillis + 1 truncates a partial
+    // final minute and can miss a saved reading in that minute.
+    fun legacyDuplicateSearchBounds(cycle: CycleDateRange): Pair<String, String> {
+        require(cycle.startMillis >= 0L && cycle.endMillis >= cycle.startMillis)
+        val formatter = SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.US).apply {
+            timeZone = TimeZone.getTimeZone(cycle.timeZoneId)
+        }
+        val endExclusive = Math.addExact(cycle.endMillis - cycle.endMillis % 60_000L, 60_000L)
+        return formatter.format(Date(cycle.startMillis)) to formatter.format(Date(endExclusive))
+    }
+
     fun fromServerBounds(
         type: ReadingCycleType,
         cycleKey: String,

@@ -445,9 +445,8 @@ class FieldReadingRepository(
         val uploadAt = com.example.data.ReadingCycleCalculator.captureReadingInstant(cycleRange, capturedAt)
             ?: return@withLock Result.failure(Exception("انتهت صلاحية نسخة دورة القراءة المحفوظة أو لم تتطابق مع وقت القراءة. اتصل بالإنترنت لتحديث الدورة."))
         val cycleKey = cycleRange.cycleKey ?: return@withLock Result.failure(Exception("تعذر التحقق من هوية دورة القراءة الحالية. اتصل بالإنترنت وحدّث بيانات الدورة قبل تسجيل القراءة."))
-        val zone = TimeZone.getTimeZone(cycleRange.timeZoneId)
-        val startText = SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.US).apply { timeZone = zone }.format(Date(cycleRange.startMillis))
-        val endExclusiveText = SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.US).apply { timeZone = zone }.format(Date(cycleRange.endMillis + 1L))
+        val (startText, endExclusiveText) =
+            com.example.data.ReadingCycleCalculator.legacyDuplicateSearchBounds(cycleRange)
         val reading = PendingReadingEntity(subscriberId = subscriberId, currentReading = currentReading,
             readingDate = currentDateTime(capturedAt), readingAtUtc = epochToUtc(uploadAt),
             createdAt = capturedAt, notes = notes, latitude = latitude, longitude = longitude,

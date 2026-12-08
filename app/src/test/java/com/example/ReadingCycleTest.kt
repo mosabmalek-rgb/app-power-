@@ -142,6 +142,30 @@ class ReadingCycleTest {
     }
 
     @Test
+    fun legacyDuplicateSearchIncludesTheEntireInclusiveEndingMinute() {
+        val cycle = com.example.data.CycleDateRange(
+            ReadingCycleType.MONTHLY, 1796631000000L - 59_999L, 1796631000000L,
+            "test", "test", timeZoneId = "UTC", cycleKey = "cycle"
+        )
+        for (offset in listOf(0L, 1L, 59_998L, 59_999L)) {
+            val bounds = ReadingCycleCalculator.legacyDuplicateSearchBounds(
+                cycle.copy(endMillis = 1796631000000L + offset)
+            )
+            assertEquals("2026-12-07 08:09", bounds.first)
+            assertEquals("2026-12-07 08:11", bounds.second)
+            assertTrue("2026-12-07 08:10" >= bounds.first && "2026-12-07 08:10" < bounds.second)
+        }
+        assertEquals(
+            "2026-12-07 08:09" to "2026-12-07 08:12",
+            ReadingCycleCalculator.legacyDuplicateSearchBounds(cycle.copy(endMillis = 1796631060000L))
+        )
+        assertEquals(
+            "2026-12-07 10:09" to "2026-12-07 10:11",
+            ReadingCycleCalculator.legacyDuplicateSearchBounds(cycle.copy(timeZoneId = "Asia/Gaza"))
+        )
+    }
+
+    @Test
     fun serverCycleBoundsPreserveCanonicalIdentityAndTimezone() {
         val range = ReadingCycleCalculator.fromServerBounds(
             ReadingCycleType.MONTHLY, "MONTHLY:2026-10-30",
