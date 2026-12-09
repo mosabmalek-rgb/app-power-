@@ -435,9 +435,9 @@ class FieldReadingViewModel(application: Application) : AndroidViewModel(applica
                 notes = notes
             )
             if (success) {
-                onResult(true, "تم حفظ الدفعة المالية محلياً بنجاح")
+                onResult(true, "تم حفظ الدفعة على الجهاز فقط، ولم تُرحّل إلى المنصة.")
             } else {
-                onResult(false, "الرجاء إدخال قيمة دفعة صالحة أكبر من الصفر")
+                onResult(false, "تعذر حفظ الدفعة. تحقق من المبلغ والمشترك والفرع الحالي.")
             }
         }
     }

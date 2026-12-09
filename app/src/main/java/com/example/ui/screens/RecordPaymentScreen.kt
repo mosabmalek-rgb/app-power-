@@ -177,11 +177,18 @@ fun RecordPaymentScreen(
 
                 Spacer(modifier = Modifier.height(16.dp))
 
+                Text(
+                    "تنبيه: حفظ محلي فقط. لا يتم ترحيل الدفعة المالية إلى المنصة عبر هذا التطبيق حالياً.",
+                    color = MaterialTheme.colorScheme.error,
+                    style = MaterialTheme.typography.bodySmall,
+                    modifier = Modifier.testTag("local_payment_only_notice")
+                )
+
                 // Submit Action Button
                 Button(
                     onClick = {
                         val amountVal = amountStr.toDoubleOrNull()
-                        if (amountVal == null || amountVal <= 0) {
+                        if (amountVal == null || !amountVal.isFinite() || amountVal <= 0) {
                             Toast.makeText(context, "الرجاء إدخال مبلغ دفع صالح وموجب", Toast.LENGTH_SHORT).show()
                             return@Button
                         }

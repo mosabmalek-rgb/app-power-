@@ -44,9 +44,13 @@ import java.util.TimeZone
 data class SyncSummary(
     val synced: Int,
     val retryable: Int,
-    val needsReview: Int
+    val needsReview: Int,
+    val outstandingPayments: Int = 0
 ) {
-    fun message(): String = "تمت مزامنة $synced قراءة. بقيت $retryable قراءة ستُعاد محاولتها تلقائياً، و$needsReview قراءة تحتاج مراجعة الفني."
+    fun message(): String {
+        val readings = "تمت مزامنة $synced قراءة. بقيت $retryable قراءة ستُعاد محاولتها تلقائياً، و$needsReview قراءة تحتاج مراجعة الفني."
+        return if (outstandingPayments > 0) "$readings توجد $outstandingPayments دفعة محفوظة محلياً ولم تُرحّل مالياً إلى المنصة." else readings
+    }
 }
 
 class FieldReadingRepository(
@@ -625,7 +629,7 @@ class FieldReadingRepository(
                 // Subscription, branch and session are rechecked by refreshSubscribers().
                 // WorkManager must still poll for remote changes when no readings were created.
                 refreshSubscribersWithinUploadLock().getOrThrow()
-                val summary = SyncSummary(0, 0, 0)
+                val summary = SyncSummary(0, 0, 0, dao.outstandingPaymentCount())
                 queueSyncEvent(branchId, "sync_cycle", "success", summary)
                 // A previous upload may have been acknowledged before its Delta
                 // refresh failed. Compact those rows only after a verified refresh
@@ -714,12 +718,12 @@ class FieldReadingRepository(
             // explicit retryable failure; do not falsely claim complete synchronization.
             // All posted readings remain idempotent by clientOperationId.
             refreshSubscribersWithinUploadLock().getOrThrow()
-            val summary = SyncSummary(synced, retryable, needsReview)
+            val summary = SyncSummary(synced, retryable, needsReview, dao.outstandingPaymentCount())
             queueSyncEvent(branchId, "sync_cycle", when { needsReview > 0 -> "needs_review"; retryable > 0 -> "partial"; else -> "success" }, summary)
             // Compact only after verified Delta and persisted sync event. Do not
             // announce 100% if the final local cleanup fails.
             dao.clearSyncedReadings()
-            onProgress(100, "اكتملت دورة المزامنة: $synced قراءة ناجحة، $retryable لإعادة المحاولة، $needsReview للمراجعة.")
+            onProgress(100, summary.message())
             summary
         }
         outcome.exceptionOrNull()?.let { failure ->

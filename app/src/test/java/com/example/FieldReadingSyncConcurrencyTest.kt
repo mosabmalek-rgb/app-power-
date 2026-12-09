@@ -204,6 +204,28 @@ class FieldReadingSyncConcurrencyTest {
         ))
     }
 
+    @Test fun readingSyncReportsOutstandingPaymentsWithoutChangingTheirStatus() = runBlocking {
+        authenticate()
+        val pending = PendingPaymentEntity(
+            subscriberId = "15", amount = 21.5, paymentMethod = "CASH",
+            notes = "local payment", status = "pending", clientReferenceId = "pending-payment-reference"
+        )
+        db.dao().insertPendingPayment(pending)
+        db.dao().insertPendingPayment(pending.copy(status = "failed", clientReferenceId = "failed-payment-reference"))
+        db.dao().insertPendingPayment(pending.copy(status = "synced", clientReferenceId = "synced-payment-reference"))
+        val result = withTimeout(15000) { repository(fakeApi()).syncAllData { _, _ -> } }
+        val summary = result.getOrThrow()
+        assertEquals(0, summary.synced)
+        assertEquals(2, summary.outstandingPayments)
+        assertTrue(summary.message().contains("2"))
+        assertTrue(summary.message().contains("لم تُرحّل"))
+        assertEquals(3, db.dao().anyPaymentCount())
+        assertEquals("pending-payment-reference", db.dao().getPendingPaymentsWithStatus("pending").single().clientReferenceId)
+        assertEquals("failed-payment-reference", db.dao().getPendingPaymentsWithStatus("failed").single().clientReferenceId)
+        assertEquals("synced-payment-reference", db.dao().getPendingPaymentsWithStatus("synced").single().clientReferenceId)
+        assertEquals(0, calls.get())
+    }
+
     // Exercise the production Room query and @Transaction, not a mock DAO.
     @Test fun legacyFinalMinuteBlocksDuplicateInRoom() = runBlocking {
         val dao = db.dao()
