@@ -68,6 +68,7 @@ class FieldReadingSyncConcurrencyTest {
     private val seenUpload = CompletableDeferred<MobileReadingRequest>()
     private val heldAck = CompletableDeferred<MobileReadingResponse>()
     @Volatile private var replyImmediatelyAfterFirst = false
+    @Volatile private var scriptedReadingReply: ((MobileReadingRequest) -> MobileReadingResponse)? = null
     @Volatile private var failDelta = false
     @Volatile private var legacyOnlyServer = false
     @Volatile private var legacyBreakSecondPage = false
@@ -104,7 +105,10 @@ class FieldReadingSyncConcurrencyTest {
                 postedReadingAt += request.readingAt
                 val attempt = calls.incrementAndGet()
                 seenUpload.complete(request)
-                if (attempt == 1) {
+                val scripted = scriptedReadingReply
+                if (scripted != null) {
+                    scripted(request)
+                } else if (attempt == 1) {
                     // Suspend without blocking an Android/Coroutine thread.
                     // This continuation belongs to the original Retrofit suspend call.
                     @Suppress("UNCHECKED_CAST")
@@ -317,6 +321,62 @@ class FieldReadingSyncConcurrencyTest {
         assertEquals(listOf(operationKey), postedKeys.toList())
         assertEquals(0, db.dao().anyReadingCount())
         assertEquals("Worker still polls Delta with an empty outbox", 2, deltaCalls.get())
+    }
+
+    @Test fun mixedReadingBatchRetriesOnlyTransientFailureAndKeepsReviewBacklogVisible() = runBlocking {
+        authenticate()
+        val dao = db.dao()
+        val accepted = "mixed-accepted"
+        val retry = "mixed-retry"
+        val conflict = "mixed-conflict"
+        val prior = "mixed-prior-review"
+        val instant = "2026-11-23T10:00:00.000Z"
+        for ((index, key) in listOf(accepted, retry, conflict, prior).withIndex()) {
+            dao.insertPendingReading(PendingReadingEntity(
+                subscriberId = (15 + index).toString(), currentReading = 5.0,
+                readingDate = "2026-11-23 12:00", notes = "", latitude = 0.0, longitude = 0.0,
+                photoPath = null, status = if (key == prior) "needs_review" else "pending",
+                clientReferenceId = key, readingValueText = "5.0", readingCycleKey = "cycle-1",
+                readingAtUtc = instant
+            ))
+        }
+        scriptedReadingReply = { request ->
+            when (request.clientOperationId) {
+                accepted -> MobileReadingResponse(100L, "accepted", null, false)
+                retry -> throw java.io.IOException("synthetic temporary outage")
+                conflict -> throw HttpException(Response.error<Any>(
+                    409, """{"error":{"code":"READING_ALREADY_EXISTS_IN_CYCLE","message":"Synthetic duplicate"}}""".toResponseBody()))
+                else -> error("Unexpected reading")
+            }
+        }
+        val repo = repository(fakeApi())
+        val first = withTimeout(15000) { repo.syncAllData { _, _ -> } }.getOrThrow()
+        assertEquals(listOf(1, 1, 1, 2), listOf(first.synced, first.retryable, first.needsReview, first.remainingReview))
+        assertEquals(setOf(accepted, retry, conflict), postedKeys.toSet())
+        assertEquals(3, calls.get())
+        val retryRow = dao.getPendingReadingsWithStatus("retryable").single()
+        assertEquals(retry, retryRow.clientReferenceId)
+        assertEquals(instant, retryRow.readingAtUtc)
+        val held = dao.getPendingReadingsWithStatus("needs_review").associateBy { it.clientReferenceId }
+        assertEquals(setOf(conflict, prior), held.keys)
+        assertEquals(3, dao.anyReadingCount())
+
+        scriptedReadingReply = { request ->
+            check(request.clientOperationId == retry && request.readingAt == instant)
+            MobileReadingResponse(101L, "accepted", null, true)
+        }
+        val recovered = withTimeout(15000) { repo.syncAllData { _, _ -> } }.getOrThrow()
+        assertEquals(listOf(1, 0, 0, 2), listOf(recovered.synced, recovered.retryable, recovered.needsReview, recovered.remainingReview))
+        assertEquals(4, calls.get())
+        assertEquals(retry, postedKeys.last())
+        assertEquals(held, dao.getPendingReadingsWithStatus("needs_review").associateBy { it.clientReferenceId })
+        val emptyUpload = withTimeout(15000) { repo.syncAllData { _, _ -> } }.getOrThrow()
+        assertEquals(0, emptyUpload.synced)
+        assertEquals(2, emptyUpload.remainingReview)
+        assertTrue(emptyUpload.message().contains("2 قراءة تحتاج مراجعة"))
+        assertEquals(4, calls.get())
+        assertEquals(2, dao.anyReadingCount())
+        assertEquals(3, deltaCalls.get())
     }
 
     @Test fun cancelledInFlightReadingKeepsKeyAndCanBeSafelyReplayed() = runBlocking {

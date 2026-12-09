@@ -170,6 +170,9 @@ interface FieldReadingDao {
     @Query("SELECT * FROM pending_readings WHERE status = :status ORDER BY createdAt DESC")
     suspend fun getPendingReadingsWithStatus(status: String): List<PendingReadingEntity>
 
+    @Query("SELECT COUNT(*) FROM pending_readings WHERE status = :status")
+    suspend fun readingCountWithStatus(status: String): Int
+
     @Query("SELECT readingAtUtc FROM pending_readings WHERE localId = :localId LIMIT 1")
     suspend fun getReadingAtUtc(localId: Int): String?
 
