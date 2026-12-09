@@ -247,6 +247,9 @@ interface FieldReadingDao {
     @Query("SELECT * FROM pending_payments WHERE status = :status ORDER BY createdAt DESC")
     suspend fun getPendingPaymentsWithStatus(status: String): List<PendingPaymentEntity>
 
+    @Query("SELECT * FROM pending_payments WHERE clientReferenceId = :reference")
+    suspend fun paymentsForReference(reference: String): List<PendingPaymentEntity>
+
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertPendingPayment(payment: PendingPaymentEntity): Long
 

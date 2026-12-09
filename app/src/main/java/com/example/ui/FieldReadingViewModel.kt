@@ -425,15 +425,23 @@ class FieldReadingViewModel(application: Application) : AndroidViewModel(applica
         amount: Double,
         paymentMethod: String,
         notes: String,
+        clientReferenceId: String,
         onResult: (Boolean, String) -> Unit
     ) {
         viewModelScope.launch {
-            val success = repository.savePayment(
-                subscriberId = subscriberId,
-                amount = amount,
-                paymentMethod = paymentMethod,
-                notes = notes
-            )
+            val success = try {
+                repository.savePayment(
+                    subscriberId = subscriberId,
+                    amount = amount,
+                    paymentMethod = paymentMethod,
+                    notes = notes,
+                    clientReferenceId = clientReferenceId
+                )
+            } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                false
+            }
             if (success) {
                 onResult(true, "تم حفظ الدفعة على الجهاز فقط، ولم تُرحّل إلى المنصة.")
             } else {

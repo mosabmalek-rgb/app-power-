@@ -11,6 +11,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
@@ -55,6 +56,8 @@ fun RecordPaymentScreen(
             }
         } else {
             val sub = subscriber!!
+            val paymentReference = rememberSaveable(sub.id) { java.util.UUID.randomUUID().toString() }
+            var submitting by remember(sub.id) { mutableStateOf(false) }
 
             Column(
                 modifier = Modifier
@@ -186,19 +189,24 @@ fun RecordPaymentScreen(
 
                 // Submit Action Button
                 Button(
+                    enabled = !submitting,
                     onClick = {
+                        if (submitting) return@Button
                         val amountVal = amountStr.toDoubleOrNull()
                         if (amountVal == null || !amountVal.isFinite() || amountVal <= 0) {
                             Toast.makeText(context, "الرجاء إدخال مبلغ دفع صالح وموجب", Toast.LENGTH_SHORT).show()
                             return@Button
                         }
 
+                        submitting = true
                         viewModel.savePayment(
                             subscriberId = sub.id,
                             amount = amountVal,
                             paymentMethod = paymentMethod,
-                            notes = notes
+                            notes = notes,
+                            clientReferenceId = paymentReference
                         ) { success, message ->
+                            if (!success) submitting = false
                             Toast.makeText(context, message, Toast.LENGTH_LONG).show()
                             if (success) {
                                 onBack()
