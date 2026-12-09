@@ -73,6 +73,12 @@ class FieldReadingAccountWriteRaceTest {
     @Test fun pendingPaymentCannotBeInsertedAfterSessionRevokedWhileWaitingForAccountLock() = runBlocking {
         authorize()
         val repo = FieldReadingRepository(context, db.dao(), store)
+        // Keep all non-session preconditions valid: a missing subscriber
+        // would otherwise make this regression pass even without rechecking.
+        db.dao().insertSubscribers(listOf(SubscriberEntity(
+            id = "15", refNumber = "S15", name = "Local", phone = "", address = "",
+            branchId = "7", lastReading = 5.0, lastReadingDate = "", balance = 0.0
+        )))
         val lock = accountMutex()
         lock.lock()
         try {
@@ -87,6 +93,10 @@ class FieldReadingAccountWriteRaceTest {
         } finally {
             if (lock.isLocked) lock.unlock()
         }
+        // Positive control: the identical intent is valid with a valid session.
+        authorize()
+        assertTrue(repo.savePayment("15", 21.5, "CASH", "offline"))
+        assertEquals(1, db.dao().getPendingPaymentsWithStatus("pending").size)
     }
 
     @Test fun localPaymentRequiresFinitePositiveAmountAndCachedSubscriberInCurrentBranch() = runBlocking {
@@ -155,6 +165,21 @@ class FieldReadingAccountWriteRaceTest {
     @Test fun pendingReadingCannotBeInsertedAfterSessionRevokedWhileWaitingForAccountLock() = runBlocking {
         authorize()
         val repo = FieldReadingRepository(context, db.dao(), store)
+        val now = System.currentTimeMillis()
+        val start = now - 86_400_000L
+        val end = now + 86_400_000L
+        val current = CycleDateRange(ReadingCycleType.MONTHLY, start, end, "test", "test", cycleKey = "cycle-test")
+        fun configureCycle() {
+            prefs.edit().putString("server_cycle_key", "cycle-test")
+                .putLong("server_cycle_start", start).putLong("server_cycle_end", end)
+                .putString("reading_cycle_type", "MONTHLY").commit()
+        }
+        configureCycle()
+        db.dao().insertSubscribers(listOf(SubscriberEntity(
+            id = "16", refNumber = "S16", name = "Local", phone = "", address = "",
+            branchId = "7", lastReading = 5.0, lastReadingDate = "", balance = 0.0,
+            currentCycleKey = "cycle-test"
+        )))
         val originalKey = "original-outbox-reference"
         db.dao().insertPendingReading(PendingReadingEntity(
             subscriberId = "15", currentReading = 5.0, readingDate = "2026-11-01 12:00",
@@ -169,13 +194,7 @@ class FieldReadingAccountWriteRaceTest {
                     subscriberId = "16", currentReading = 9.0, notes = "",
                     latitude = 0.0, longitude = 0.0, photoPath = null,
                     isReadingReset = false,
-                    cycleRange = CycleDateRange(
-                        cycleType = ReadingCycleType.MONTHLY,
-                        startMillis = 0,
-                        endMillis = Long.MAX_VALUE - 1,
-                        labelAr = "test", shortRangeText = "test",
-                        cycleKey = "cycle-test"
-                    )
+                    cycleRange = current
                 )
             }
             assertFalse(attempted.isCompleted)
@@ -189,5 +208,10 @@ class FieldReadingAccountWriteRaceTest {
         } finally {
             if (lock.isLocked) lock.unlock()
         }
+        authorize()
+        configureCycle()
+        assertTrue(repo.saveReading("16", 9.0, "", 0.0, 0.0, null, false, current).isSuccess)
+        assertEquals("cycle-test", db.dao().getPendingReadingsWithStatus("pending").single().readingCycleKey)
+        assertEquals(originalKey, db.dao().getPendingReadingsWithStatus("retryable").single().clientReferenceId)
     }
 }
