@@ -162,6 +162,47 @@ class FieldReadingAccountWriteRaceTest {
         assertEquals(1, db.dao().anyReadingCount())
     }
 
+    @Test fun priorCycleReadingDoesNotBlockNewCycleAndDuplicatesStaySubscriberScoped() = runBlocking {
+        authorize()
+        val repo = FieldReadingRepository(context, db.dao(), store)
+        val now = System.currentTimeMillis()
+        val start = now - 86_400_000L
+        val end = now + 86_400_000L
+        val current = CycleDateRange(ReadingCycleType.MONTHLY, start, end, "test", "test", cycleKey = "cycle-current")
+        prefs.edit().putString("server_cycle_key", "cycle-current")
+            .putLong("server_cycle_start", start).putLong("server_cycle_end", end)
+            .putString("reading_cycle_type", "MONTHLY").commit()
+        val row = SubscriberEntity(
+            id = "15", refNumber = "S15", name = "First", phone = "", address = "",
+            branchId = "7", lastReading = 5.0, lastReadingDate = "", balance = 0.0,
+            currentCycleKey = "cycle-current"
+        )
+        db.dao().insertSubscribers(listOf(row, row.copy(id = "16", refNumber = "S16", name = "Second")))
+        val priorDate = com.example.data.ReadingCycleCalculator.formatReadingMinute(
+            start - 86_400_000L, current.timeZoneId
+        )
+        db.dao().insertPendingReading(PendingReadingEntity(
+            subscriberId = "15", currentReading = 5.0, readingDate = priorDate,
+            notes = "", latitude = 0.0, longitude = 0.0, photoPath = null,
+            status = "retryable", clientReferenceId = "prior-cycle-reference",
+            readingCycleKey = "cycle-previous"
+        ))
+        suspend fun save(id: String, value: Double = 9.0, reset: Boolean = false) =
+            repo.saveReading(id, value, "", 0.0, 0.0, null, reset, current)
+        assertTrue(save("15", 4.0).isFailure)
+        assertEquals(1, db.dao().anyReadingCount())
+        assertTrue(save("15").isSuccess)
+        assertTrue(save("15", 10.0).isFailure)
+        assertTrue(save("16", 2.0, true).isSuccess)
+        assertTrue(save("16", 3.0, true).isFailure)
+        val pending = db.dao().getPendingReadingsWithStatus("pending")
+        assertEquals(2, pending.size)
+        assertEquals(setOf("15", "16"), pending.map { it.subscriberId }.toSet())
+        assertTrue(pending.all { it.readingCycleKey == "cycle-current" })
+        assertEquals("prior-cycle-reference", db.dao().getPendingReadingsWithStatus("retryable").single().clientReferenceId)
+        assertEquals(3, db.dao().anyReadingCount())
+    }
+
     @Test fun pendingReadingCannotBeInsertedAfterSessionRevokedWhileWaitingForAccountLock() = runBlocking {
         authorize()
         val repo = FieldReadingRepository(context, db.dao(), store)
