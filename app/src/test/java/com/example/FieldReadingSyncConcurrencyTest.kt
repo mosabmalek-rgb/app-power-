@@ -218,7 +218,7 @@ class FieldReadingSyncConcurrencyTest {
         assertEquals(0, summary.synced)
         assertEquals(2, summary.outstandingPayments)
         assertTrue(summary.message().contains("2"))
-        assertTrue(summary.message().contains("لم تُرحّل"))
+        assertTrue(summary.message().contains("للمراجعة الإدارية فقط"))
         assertEquals(3, db.dao().anyPaymentCount())
         assertEquals("pending-payment-reference", db.dao().getPendingPaymentsWithStatus("pending").single().clientReferenceId)
         assertEquals("failed-payment-reference", db.dao().getPendingPaymentsWithStatus("failed").single().clientReferenceId)

@@ -70,105 +70,21 @@ class FieldReadingAccountWriteRaceTest {
         db.close()
     }
 
-    @Test fun pendingPaymentCannotBeInsertedAfterSessionRevokedWhileWaitingForAccountLock() = runBlocking {
+    @Test fun readingOnlyAppPreservesLegacyFinancialRowsAndRejectsImplicitIdentityCleanup() = runBlocking {
         authorize()
         val repo = FieldReadingRepository(context, db.dao(), store)
-        // Keep all non-session preconditions valid: a missing subscriber
-        // would otherwise make this regression pass even without rechecking.
-        db.dao().insertSubscribers(listOf(SubscriberEntity(
-            id = "15", refNumber = "S15", name = "Local", phone = "", address = "",
-            branchId = "7", lastReading = 5.0, lastReadingDate = "", balance = 0.0
-        )))
-        val lock = accountMutex()
-        lock.lock()
-        try {
-            val attempted = async(start = CoroutineStart.UNDISPATCHED) {
-                repo.savePayment("15", 21.5, "CASH", "offline")
-            }
-            assertFalse(attempted.isCompleted)
-            store.clear() // Simulates credential revocation/account rotation while queued.
-            lock.unlock()
-            assertFalse(attempted.await())
-            assertEquals(0, db.dao().getPendingPaymentsWithStatus("pending").size)
-        } finally {
-            if (lock.isLocked) lock.unlock()
-        }
-        // Positive control: the identical intent is valid with a valid session.
-        authorize()
-        assertTrue(repo.savePayment("15", 21.5, "CASH", "offline"))
-        assertEquals(1, db.dao().getPendingPaymentsWithStatus("pending").size)
-    }
-
-    @Test fun localPaymentRequiresFinitePositiveAmountAndCachedSubscriberInCurrentBranch() = runBlocking {
-        authorize()
-        val repo = FieldReadingRepository(context, db.dao(), store)
-        val row = SubscriberEntity(
-            id = "15", refNumber = "S15", name = "Local", phone = "", address = "",
-            branchId = "7", lastReading = 5.0, lastReadingDate = "", balance = 0.0
+        val old = com.example.data.PendingPaymentEntity(
+            subscriberId = "15", amount = 21.5, paymentMethod = "CASH",
+            notes = "legacy receipt", status = "pending", clientReferenceId = "legacy-payment-reference"
         )
-        assertFalse(repo.savePayment("15", 21.5, "CASH", "offline"))
-        db.dao().insertSubscribers(listOf(row.copy(branchId = "8")))
-        assertFalse(repo.savePayment("15", 21.5, "CASH", "offline"))
-        db.dao().insertSubscribers(listOf(row))
-        for (amount in listOf(0.0, -1.0, Double.NaN, Double.POSITIVE_INFINITY, Double.NEGATIVE_INFINITY)) {
-            assertFalse(repo.savePayment("15", amount, "CASH", "offline"))
-        }
-        assertEquals(0, db.dao().getPendingPaymentsWithStatus("pending").size)
-        assertTrue(repo.savePayment("15", 21.5, "CASH", "offline"))
-        assertEquals(1, db.dao().getPendingPaymentsWithStatus("pending").size)
-    }
-
-    @Test fun expiredSubscriptionDoesNotCreateNewPaymentAndPreservesExistingIntent() = runBlocking {
-        authorize()
-        val repo = FieldReadingRepository(context, db.dao(), store)
-        db.dao().insertSubscribers(listOf(SubscriberEntity(
-            id = "15", refNumber = "S15", name = "Local", phone = "", address = "",
-            branchId = "7", lastReading = 5.0, lastReadingDate = "", balance = 0.0
-        )))
-        val firstKey = java.util.UUID.randomUUID().toString()
-        val nextKey = java.util.UUID.randomUUID().toString()
-        assertTrue(repo.savePayment("15", 21.5, "CASH", "receipt", firstKey))
-        val original = db.dao().paymentsForReference(firstKey).single()
-        authorize("2000-01-01T00:00:00Z")
-        assertFalse(repo.isSubscriptionValidOffline())
-        assertFalse(repo.savePayment("15", 35.0, "BANK", "next", nextKey))
-        assertEquals(original, db.dao().paymentsForReference(firstKey).single())
-        assertTrue(db.dao().paymentsForReference(nextKey).isEmpty())
+        db.dao().insertPendingPayment(old)
+        val saved = db.dao().paymentsForReference(old.clientReferenceId).single()
+        assertTrue(db.dao().hasUnsentWork())
+        assertTrue(runCatching { db.dao().clearSubscriberCacheForIdentityChange() }.isFailure)
+        assertEquals(saved, db.dao().paymentsForReference(old.clientReferenceId).single())
         assertEquals(1, db.dao().anyPaymentCount())
-        authorize()
-        assertTrue(repo.isSubscriptionValidOffline())
-        assertTrue(repo.savePayment("15", 21.5, "CASH", "receipt", firstKey))
-        assertEquals(original, db.dao().paymentsForReference(firstKey).single())
-        assertTrue(repo.savePayment("15", 35.0, "BANK", "next", nextKey))
-        assertEquals(2, db.dao().anyPaymentCount())
-    }
-
-    @Test fun identicalPaymentIntentReplaysLocallyWithoutDuplicatingOrChangingPayload() = runBlocking {
-        authorize()
-        val repo = FieldReadingRepository(context, db.dao(), store)
-        val row = SubscriberEntity(
-            id = "15", refNumber = "S15", name = "Local", phone = "", address = "",
-            branchId = "7", lastReading = 5.0, lastReadingDate = "", balance = 0.0
-        )
-        db.dao().insertSubscribers(listOf(row, row.copy(id = "16", refNumber = "S16")))
-        val key = java.util.UUID.randomUUID().toString()
-        val first = async { repo.savePayment("15", 21.5, "CASH", "receipt", key) }
-        val second = async { repo.savePayment("15", 21.5, "CASH", "receipt", key) }
-        assertTrue(first.await())
-        assertTrue(second.await())
-        assertFalse(repo.savePayment("15", 22.0, "CASH", "receipt", key))
-        assertFalse(repo.savePayment("15", 21.5, "BANK", "receipt", key))
-        assertFalse(repo.savePayment("15", 21.5, "CASH", "changed", key))
-        assertFalse(repo.savePayment("16", 21.5, "CASH", "receipt", key))
-        assertFalse(repo.savePayment("15", 21.5, "OTHER", "receipt"))
-        val original = db.dao().paymentsForReference(key).single()
-        assertEquals("pending", original.status)
-        assertEquals(21.5, original.amount, 0.0)
-        assertEquals("CASH", original.paymentMethod)
-        assertEquals("receipt", original.notes)
-        assertEquals(1, db.dao().anyPaymentCount())
-        assertTrue(repo.savePayment("15", 21.5, "CASH", "receipt"))
-        assertEquals(2, db.dao().anyPaymentCount())
+        assertFalse(repo.javaClass.methods.any { it.name == "savePayment" })
+        assertFalse(com.example.ui.FieldReadingViewModel::class.java.methods.any { it.name == "savePayment" })
     }
 
     @Test fun staleSubscriberCycleAndStaleScreenRangeCannotCreateReading() = runBlocking {

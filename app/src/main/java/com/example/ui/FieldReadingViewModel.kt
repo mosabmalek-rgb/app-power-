@@ -420,36 +420,6 @@ class FieldReadingViewModel(application: Application) : AndroidViewModel(applica
         }
     }
 
-    fun savePayment(
-        subscriberId: String,
-        amount: Double,
-        paymentMethod: String,
-        notes: String,
-        clientReferenceId: String,
-        onResult: (Boolean, String) -> Unit
-    ) {
-        viewModelScope.launch {
-            val success = try {
-                repository.savePayment(
-                    subscriberId = subscriberId,
-                    amount = amount,
-                    paymentMethod = paymentMethod,
-                    notes = notes,
-                    clientReferenceId = clientReferenceId
-                )
-            } catch (cancelled: kotlinx.coroutines.CancellationException) {
-                throw cancelled
-            } catch (_: Exception) {
-                false
-            }
-            if (success) {
-                onResult(true, "تم حفظ الدفعة على الجهاز فقط، ولم تُرحّل إلى المنصة.")
-            } else {
-                onResult(false, "تعذر حفظ الدفعة. تحقق من المبلغ والمشترك والفرع الحالي.")
-            }
-        }
-    }
-
     fun refreshSubscribers() {
         viewModelScope.launch {
             _isSyncing.value = true

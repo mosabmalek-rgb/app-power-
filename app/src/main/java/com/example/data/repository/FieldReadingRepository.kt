@@ -49,7 +49,7 @@ data class SyncSummary(
 ) {
     fun message(): String {
         val readings = "تمت مزامنة $synced قراءة. بقيت $retryable قراءة ستُعاد محاولتها تلقائياً، و$needsReview قراءة تحتاج مراجعة الفني."
-        return if (outstandingPayments > 0) "$readings توجد $outstandingPayments دفعة محفوظة محلياً ولم تُرحّل مالياً إلى المنصة." else readings
+        return if (outstandingPayments > 0) "$readings توجد $outstandingPayments دفعة قديمة محفوظة محلياً للمراجعة الإدارية فقط." else readings
     }
 }
 
@@ -467,31 +467,6 @@ class FieldReadingRepository(
             return@withLock Result.failure(Exception("توجد قراءة محفوظة لهذا المشترك في دورة القراءة الحالية، محلية أو على الخادم."))
         }
         return@withLock Result.success(Unit)
-    }
-
-    // Payment intent must not be persisted under an identity that changed in flight.
-    suspend fun savePayment(subscriberId: String, amount: Double, paymentMethod: String, notes: String,
-        clientReferenceId: String = java.util.UUID.randomUUID().toString()): Boolean = accountScopeMutex.withLock {
-        if (runCatching {
-            requireSubscriptionForOffline()
-            requireVerifiedCacheScope()
-        }.isFailure) return@withLock false
-        if (!amount.isFinite() || amount <= 0 || paymentMethod !in setOf("CASH", "BANK")) return@withLock false
-        if (runCatching { java.util.UUID.fromString(clientReferenceId).toString() }.getOrNull() != clientReferenceId) return@withLock false
-        val subscriber = dao.getSubscriberById(subscriberId) ?: return@withLock false
-        if (subscriber.branchId != activeBranchId().toString()) return@withLock false
-        // One immutable local intent, even if the same submission is retried.
-        // Do not modify older rows or infer that local persistence means upload.
-        val existing = dao.paymentsForReference(clientReferenceId)
-        if (existing.isNotEmpty()) {
-            return@withLock existing.size == 1 && existing.single().let {
-                it.subscriberId == subscriberId && it.amount == amount &&
-                    it.paymentMethod == paymentMethod && it.notes == notes
-            }
-        }
-        dao.insertPendingPayment(PendingPaymentEntity(subscriberId = subscriberId, amount = amount,
-            paymentMethod = paymentMethod, notes = notes, status = "pending", clientReferenceId = clientReferenceId))
-        true
     }
 
     // Public/manual refresh shares the upload gate with WorkManager. Otherwise a

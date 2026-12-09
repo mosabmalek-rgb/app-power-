@@ -35,7 +35,7 @@ fun SyncScreen(
     val retryableReadings = pendingReadings.filter { it.status == "retryable" }
     val needsReviewReadings = pendingReadings.filter { it.status == "needs_review" }
     val outstandingPayments = pendingPayments.count { it.status != "synced" }
-    val totalPending = pendingReadingsCount + retryableReadings.size + needsReviewReadings.size + outstandingPayments
+    val totalPending = pendingReadingsCount + retryableReadings.size + needsReviewReadings.size
 
     Scaffold(
         topBar = {
@@ -80,10 +80,10 @@ fun SyncScreen(
                     SyncQueueRow(label = "عدد قراءات المشتركين المعلقة", value = pendingReadingsCount.toString(), color = MaterialTheme.colorScheme.primary)
                     SyncQueueRow(label = "إعادة محاولة تلقائية", value = retryableReadings.size.toString(), color = MaterialTheme.colorScheme.tertiary)
                     SyncQueueRow(label = "تحتاج مراجعة الفني", value = needsReviewReadings.size.toString(), color = MaterialTheme.colorScheme.error)
-                    SyncQueueRow(label = "دفعات محلية غير مرحّلة", value = outstandingPayments.toString(), color = MaterialTheme.colorScheme.error)
                     if (outstandingPayments > 0) {
+                        SyncQueueRow(label = "سجلات دفعات قديمة للمراجعة", value = outstandingPayments.toString(), color = MaterialTheme.colorScheme.error)
                         Text(
-                            "الدفعات محفوظة على الجهاز فقط. مزامنة القراءات لا ترحّل الدفعات المالية إلى المنصة.",
+                            "التطبيق مخصص للقراءات فقط. السجلات المالية القديمة محفوظة دون ترحيل أو حذف؛ راجع الإدارة.",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.error,
                             modifier = Modifier.testTag("outstanding_payment_notice")
@@ -98,7 +98,7 @@ fun SyncScreen(
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Text("إجمالي العمليات المعلقة بالتطبيق", fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                        Text("إجمالي القراءات المعلقة", fontWeight = FontWeight.Bold, fontSize = 13.sp)
                         Text(
                             text = "$totalPending عملية",
                             fontWeight = FontWeight.Bold,
@@ -143,7 +143,7 @@ fun SyncScreen(
                         Icon(Icons.Default.CloudDone, contentDescription = null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(32.dp))
                         Spacer(modifier = Modifier.width(16.dp))
                         Column {
-                            Text("لا توجد عمليات معلقة في القائمة الحالية", fontWeight = FontWeight.Bold, fontSize = 14.sp, color = MaterialTheme.colorScheme.primary)
+                            Text("لا توجد قراءات معلقة في القائمة الحالية", fontWeight = FontWeight.Bold, fontSize = 14.sp, color = MaterialTheme.colorScheme.primary)
                             Text("لا يمثل ذلك تأكيداً مستقلاً لترحيل جميع البيانات إلى المنصة.", fontSize = 11.sp, color = MaterialTheme.colorScheme.primary.copy(alpha = 0.8f))
                         }
                     }
