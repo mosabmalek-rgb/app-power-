@@ -202,6 +202,47 @@ class ReadingCycleTest {
     }
 
     @Test
+    fun adjacentAuthoritativeCyclesDoNotOverlapAtYearRollover() {
+        val previous = ReadingCycleCalculator.fromServerBounds(
+            ReadingCycleType.MONTHLY, "MONTHLY:2026-12-01",
+            "2026-12-01T00:00:00+02:00", "2026-12-31T23:59:59.999999+02:00",
+            "previous", "Asia/Gaza"
+        )!!
+        val next = ReadingCycleCalculator.fromServerBounds(
+            ReadingCycleType.MONTHLY, "MONTHLY:2027-01-01",
+            "2026-12-31T22:00:00Z", "2027-01-31T21:59:59.999999Z",
+            "next", "Asia/Gaza"
+        )!!
+        assertEquals(previous.endMillis + 1L, next.startMillis)
+        assertNull(ReadingCycleCalculator.captureReadingInstant(previous, next.startMillis))
+        assertNull(ReadingCycleCalculator.captureReadingInstant(next, previous.endMillis))
+        assertEquals(next.startMillis, ReadingCycleCalculator.captureReadingInstant(next, next.startMillis))
+        assertTrue(ReadingCycleCalculator.isDateInCycle("2026-12-31 23:59", previous))
+        assertTrue(!ReadingCycleCalculator.isDateInCycle("2026-12-31 23:59", next))
+        assertTrue(!ReadingCycleCalculator.isDateInCycle("2027-01-01 00:00", previous))
+        assertTrue(ReadingCycleCalculator.isDateInCycle("2027-01-01 00:00", next))
+    }
+
+    @Test
+    fun equivalentOffsetBoundsProduceIdenticalCaptureInstants() {
+        val utc = ReadingCycleCalculator.fromServerBounds(
+            ReadingCycleType.WEEKLY, "cycle",
+            "2026-12-07T08:00:00Z", "2026-12-07T08:59:59.999999Z", "test", "Asia/Gaza"
+        )!!
+        val offset = ReadingCycleCalculator.fromServerBounds(
+            ReadingCycleType.WEEKLY, "cycle",
+            "2026-12-07T10:00:00+02:00", "2026-12-07T10:59:59.999999+02:00", "test", "Asia/Gaza"
+        )!!
+        assertEquals(utc, offset)
+        for (instant in listOf(utc.startMillis - 1L, utc.startMillis, utc.endMillis, utc.endMillis + 1L)) {
+            assertEquals(
+                ReadingCycleCalculator.captureReadingInstant(utc, instant),
+                ReadingCycleCalculator.captureReadingInstant(offset, instant)
+            )
+        }
+    }
+
+    @Test
     fun serverCycleBoundsPreserveCanonicalIdentityAndTimezone() {
         val range = ReadingCycleCalculator.fromServerBounds(
             ReadingCycleType.MONTHLY, "MONTHLY:2026-10-30",
