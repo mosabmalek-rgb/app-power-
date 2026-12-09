@@ -31,10 +31,6 @@ fun RecordPaymentScreen(
     val subscriber by viewModel.selectedSubscriber.collectAsState()
     val context = LocalContext.current
 
-    var amountStr by remember { mutableStateOf("") }
-    var notes by remember { mutableStateOf("") }
-    var paymentMethod by remember { mutableStateOf("CASH") } // "CASH" or "BANK"
-
     Scaffold(
         topBar = {
             TopAppBar(
@@ -56,8 +52,13 @@ fun RecordPaymentScreen(
             }
         } else {
             val sub = subscriber!!
-            val paymentReference = rememberSaveable(sub.id) { java.util.UUID.randomUUID().toString() }
-            var submitting by remember(sub.id) { mutableStateOf(false) }
+            // A new subscriber/branch is a new draft, never a continuation
+            // of the prior subscriber's amount or receipt notes.
+            val paymentReference = rememberSaveable(sub.branchId, sub.id) { java.util.UUID.randomUUID().toString() }
+            var amountStr by remember(sub.branchId, sub.id) { mutableStateOf("") }
+            var notes by remember(sub.branchId, sub.id) { mutableStateOf("") }
+            var paymentMethod by remember(sub.branchId, sub.id) { mutableStateOf("CASH") }
+            var submitting by remember(sub.branchId, sub.id) { mutableStateOf(false) }
 
             Column(
                 modifier = Modifier

@@ -46,7 +46,7 @@ class FieldReadingAccountWriteRaceTest {
         return field.get(null) as Mutex
     }
 
-    private fun authorize() {
+    private fun authorize(subscriptionEndsAt: String = "2099-01-01T00:00:00Z") {
         store.clear()
         prefs.edit().clear().commit()
         val payload = """{"tenantId":1,"sessionId":99,"sub":"2"}"""
@@ -57,7 +57,7 @@ class FieldReadingAccountWriteRaceTest {
             refreshToken = "test-refresh",
             expiresIn = 3600,
             user = MobileUser(2, "Tester", "field", 1, listOf(7),
-                "2099-01-01T00:00:00Z")
+                subscriptionEndsAt)
         ))
         prefs.edit().putLong("profile_user_id", 2).putLong("profile_tenant_id", 1)
             .putLong("active_branch_id", 7).putString("subscriber_cache_scope", scope)
@@ -116,6 +116,31 @@ class FieldReadingAccountWriteRaceTest {
         assertEquals(0, db.dao().getPendingPaymentsWithStatus("pending").size)
         assertTrue(repo.savePayment("15", 21.5, "CASH", "offline"))
         assertEquals(1, db.dao().getPendingPaymentsWithStatus("pending").size)
+    }
+
+    @Test fun expiredSubscriptionDoesNotCreateNewPaymentAndPreservesExistingIntent() = runBlocking {
+        authorize()
+        val repo = FieldReadingRepository(context, db.dao(), store)
+        db.dao().insertSubscribers(listOf(SubscriberEntity(
+            id = "15", refNumber = "S15", name = "Local", phone = "", address = "",
+            branchId = "7", lastReading = 5.0, lastReadingDate = "", balance = 0.0
+        )))
+        val firstKey = java.util.UUID.randomUUID().toString()
+        val nextKey = java.util.UUID.randomUUID().toString()
+        assertTrue(repo.savePayment("15", 21.5, "CASH", "receipt", firstKey))
+        val original = db.dao().paymentsForReference(firstKey).single()
+        authorize("2000-01-01T00:00:00Z")
+        assertFalse(repo.isSubscriptionValidOffline())
+        assertFalse(repo.savePayment("15", 35.0, "BANK", "next", nextKey))
+        assertEquals(original, db.dao().paymentsForReference(firstKey).single())
+        assertTrue(db.dao().paymentsForReference(nextKey).isEmpty())
+        assertEquals(1, db.dao().anyPaymentCount())
+        authorize()
+        assertTrue(repo.isSubscriptionValidOffline())
+        assertTrue(repo.savePayment("15", 21.5, "CASH", "receipt", firstKey))
+        assertEquals(original, db.dao().paymentsForReference(firstKey).single())
+        assertTrue(repo.savePayment("15", 35.0, "BANK", "next", nextKey))
+        assertEquals(2, db.dao().anyPaymentCount())
     }
 
     @Test fun identicalPaymentIntentReplaysLocallyWithoutDuplicatingOrChangingPayload() = runBlocking {

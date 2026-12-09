@@ -472,7 +472,10 @@ class FieldReadingRepository(
     // Payment intent must not be persisted under an identity that changed in flight.
     suspend fun savePayment(subscriberId: String, amount: Double, paymentMethod: String, notes: String,
         clientReferenceId: String = java.util.UUID.randomUUID().toString()): Boolean = accountScopeMutex.withLock {
-        if (runCatching { requireVerifiedCacheScope() }.isFailure) return@withLock false
+        if (runCatching {
+            requireSubscriptionForOffline()
+            requireVerifiedCacheScope()
+        }.isFailure) return@withLock false
         if (!amount.isFinite() || amount <= 0 || paymentMethod !in setOf("CASH", "BANK")) return@withLock false
         if (runCatching { java.util.UUID.fromString(clientReferenceId).toString() }.getOrNull() != clientReferenceId) return@withLock false
         val subscriber = dao.getSubscriberById(subscriberId) ?: return@withLock false
