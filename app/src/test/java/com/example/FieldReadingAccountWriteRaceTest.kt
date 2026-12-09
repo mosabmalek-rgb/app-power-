@@ -114,6 +114,16 @@ class FieldReadingAccountWriteRaceTest {
         assertTrue(save(current.copy(cycleKey = "cycle-old")).isFailure)
         assertTrue(save(current.copy(endMillis = end + 60_000L)).isFailure)
         assertEquals(0, db.dao().anyReadingCount())
+        // Even if the summary flag is false, the existing latest reading
+        // within the authoritative cycle is already shown as read in the UI.
+        val existingDate = com.example.data.ReadingCycleCalculator.formatReadingMinute(now, current.timeZoneId)
+        db.dao().insertSubscribers(listOf(row.copy(currentCycleKey = "cycle-current", lastReadingDate = existingDate)))
+        assertTrue(save(current).isFailure)
+        assertEquals(0, db.dao().anyReadingCount())
+        db.dao().insertSubscribers(listOf(row.copy(currentCycleKey = "cycle-current", hasReadingInCurrentCycle = true)))
+        assertTrue(save(current).isFailure)
+        assertEquals(0, db.dao().anyReadingCount())
+        db.dao().insertSubscribers(listOf(row.copy(currentCycleKey = "cycle-current")))
         assertTrue(save(current).isSuccess)
         assertEquals("cycle-current", db.dao().getPendingReadingsWithStatus("pending").single().readingCycleKey)
         assertTrue(save(current).isFailure)

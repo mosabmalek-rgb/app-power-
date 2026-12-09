@@ -441,7 +441,10 @@ class FieldReadingRepository(
         val normalizedReadingText = ReadingValuePrecision.normalizeForSync(currentReading, readingValueText)
             ?: return@withLock Result.failure(Exception("القراءة يجب أن تكون رقماً صحيحاً أو تحتوي على منزلة أو منزلتين عشريتين كحد أقصى."))
         if (!isReadingReset && currentReading < subscriber.lastReading) return@withLock Result.failure(Exception("القراءة الحالية يجب أن تكون أكبر من أو تساوي القراءة السابقة."))
-        if (subscriber.hasReadingInCurrentCycle && subscriber.currentCycleKey == cycleRange.cycleKey) {
+        // Use the same known-reading classification as the subscriber list.
+        // A legacy latest-reading date within this cycle must not be ignored
+        // when the explicit summary flag is absent or temporarily inconsistent.
+        if (com.example.data.ReadingCycleCalculator.isSubscriberReadInCycle(subscriber, emptyList(), cycleRange)) {
             return@withLock Result.failure(Exception("تم تسجيل قراءة لهذا المشترك في دورة القراءة الحالية. حدّث القائمة ولا تسجل قراءة أخرى."))
         }
         val capturedAt = System.currentTimeMillis()
