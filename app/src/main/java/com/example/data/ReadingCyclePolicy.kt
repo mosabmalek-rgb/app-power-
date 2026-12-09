@@ -51,7 +51,7 @@ object ReadingCycleCalculator {
     }
 
     private fun parseServerInstant(value: String, roundStartUp: Boolean): Long? {
-        val text = value.trim()
+        val text = value
         // The server sends an explicit UTC offset; reject partial dates,
         // trailing input and missing offsets before attempting to parse.
         if (!Regex("""\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2})""").matches(text)) return null
@@ -72,6 +72,21 @@ object ReadingCycleCalculator {
         val fraction = text.substringAfter('.', "").takeWhile { it in '0'..'9' }
         val hasSubMillisecondRemainder = fraction.drop(3).any { it != '0' }
         return if (roundStartUp && hasSubMillisecondRemainder) parsed.time + 1L else parsed.time
+    }
+
+    // Do not silently substitute the device or Gaza zone for malformed
+    // authoritative configuration. Legacy display parsing remains separate.
+    fun canonicalTimeZone(value: String): TimeZone? {
+        if (value != value.trim() || value.isBlank()) return null
+        if (value !in TimeZone.getAvailableIDs() && value != "UTC" && value != "GMT") return null
+        return TimeZone.getTimeZone(value)
+    }
+
+    fun formatReadingMinute(capturedAt: Long, timeZoneId: String): String {
+        val zone = requireNotNull(canonicalTimeZone(timeZoneId)) { "Unknown cycle time zone" }
+        return SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.US).apply {
+            timeZone = zone
+        }.format(Date(capturedAt))
     }
 
     // Keep the existing minute precision, but never persist an upload instant
@@ -105,7 +120,8 @@ object ReadingCycleCalculator {
     ): CycleDateRange? {
         val start = parseServerInstant(startAt, roundStartUp = true) ?: return null
         val end = parseServerInstant(endAt, roundStartUp = false) ?: return null
-        if (cycleKey.isBlank() || start >= end) return null
+        if (cycleKey.isBlank() || cycleKey != cycleKey.trim() || start < 0L || start >= end) return null
+        val zone = canonicalTimeZone(timeZoneId) ?: return null
         val display = label.ifBlank { cycleKey }
         return CycleDateRange(
             cycleType = type,
@@ -113,7 +129,7 @@ object ReadingCycleCalculator {
             endMillis = end,
             labelAr = display,
             shortRangeText = display,
-            timeZoneId = safeTimeZone(timeZoneId).id,
+            timeZoneId = zone.id,
             cycleKey = cycleKey
         )
     }

@@ -237,8 +237,9 @@ class FieldReadingRepository(
         val end = prefs.getLong("server_cycle_end", -1L)
         val label = prefs.getString("server_cycle_label", key) ?: key
         val zone = prefs.getString("server_cycle_timezone", "Asia/Gaza") ?: "Asia/Gaza"
-        if (start < 0L || end <= start) return null
-        return com.example.data.CycleDateRange(getReadingCycleType(), start, end, label, label, zone, key)
+        if (key.isBlank() || key != key.trim() || start < 0L || end <= start) return null
+        val validatedZone = com.example.data.ReadingCycleCalculator.canonicalTimeZone(zone) ?: return null
+        return com.example.data.CycleDateRange(getReadingCycleType(), start, end, label, label, validatedZone.id, key)
     }
 
     suspend fun refreshReadingCycleConfiguration(): Result<com.example.data.CycleDateRange> = runCatching {
@@ -432,6 +433,8 @@ class FieldReadingRepository(
             savedCycle.cycleKey != cycleRange.cycleKey ||
             savedCycle.startMillis != cycleRange.startMillis ||
             savedCycle.endMillis != cycleRange.endMillis ||
+            savedCycle.timeZoneId != cycleRange.timeZoneId ||
+            savedCycle.cycleType != cycleRange.cycleType ||
             subscriber.currentCycleKey != cycleRange.cycleKey) {
             return@withLock Result.failure(Exception("بيانات دورة القراءة غير متطابقة مع قائمة المشتركين. حدّث القائمة قبل تسجيل القراءة."))
         }
@@ -448,7 +451,7 @@ class FieldReadingRepository(
         val (startText, endExclusiveText) =
             com.example.data.ReadingCycleCalculator.legacyDuplicateSearchBounds(cycleRange)
         val reading = PendingReadingEntity(subscriberId = subscriberId, currentReading = currentReading,
-            readingDate = currentDateTime(capturedAt), readingAtUtc = epochToUtc(uploadAt),
+            readingDate = com.example.data.ReadingCycleCalculator.formatReadingMinute(capturedAt, savedCycle.timeZoneId), readingAtUtc = epochToUtc(uploadAt),
             createdAt = capturedAt, notes = notes, latitude = latitude, longitude = longitude,
             photoPath = photoPath, status = "pending", isReadingReset = isReadingReset,
             fieldVerified = fieldVerified, readingValueText = normalizedReadingText, readingCycleKey = cycleKey)
@@ -754,7 +757,6 @@ class FieldReadingRepository(
         }
     }
 
-    private fun currentDateTime(capturedAt: Long): String = SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.US).format(Date(capturedAt))
 
     private fun loadImagePayload(path: String): Pair<String, String>? {
         val file = File(path)

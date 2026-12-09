@@ -166,6 +166,42 @@ class ReadingCycleTest {
     }
 
     @Test
+    fun rejectsUnknownAuthoritativeZonesAndNoncanonicalBounds() {
+        for (zone in listOf("", "Asia/Unknown", " Asia/Gaza", "UTC ")) {
+            assertNull(zone, ReadingCycleCalculator.fromServerBounds(
+                ReadingCycleType.MONTHLY, "cycle", "2026-12-01T00:00:00Z",
+                "2026-12-31T23:59:59Z", "test", zone
+            ))
+        }
+        assertNull(ReadingCycleCalculator.fromServerBounds(
+            ReadingCycleType.MONTHLY, "cycle", " 2026-12-01T00:00:00Z",
+            "2026-12-31T23:59:59Z", "test", "UTC"
+        ))
+    }
+
+    @Test
+    fun storedReadingMinuteMatchesCycleZoneRatherThanDeviceZone() {
+        val original = TimeZone.getDefault()
+        try {
+            val millis = 1796631000000L
+            for (deviceZone in listOf("America/Los_Angeles", "Asia/Tokyo", "UTC")) {
+                TimeZone.setDefault(TimeZone.getTimeZone(deviceZone))
+                assertEquals("2026-12-07 08:10", ReadingCycleCalculator.formatReadingMinute(millis, "UTC"))
+                assertEquals("2026-12-07 10:10", ReadingCycleCalculator.formatReadingMinute(millis, "Asia/Gaza"))
+                val cycle = com.example.data.CycleDateRange(
+                    ReadingCycleType.MONTHLY, millis, millis + 59_999L, "test", "test",
+                    timeZoneId = "Asia/Gaza", cycleKey = "cycle"
+                )
+                val (start, end) = ReadingCycleCalculator.legacyDuplicateSearchBounds(cycle)
+                val reading = ReadingCycleCalculator.formatReadingMinute(millis, cycle.timeZoneId)
+                assertTrue(reading >= start && reading < end)
+            }
+        } finally {
+            TimeZone.setDefault(original)
+        }
+    }
+
+    @Test
     fun serverCycleBoundsPreserveCanonicalIdentityAndTimezone() {
         val range = ReadingCycleCalculator.fromServerBounds(
             ReadingCycleType.MONTHLY, "MONTHLY:2026-10-30",
