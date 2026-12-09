@@ -426,6 +426,7 @@ class FieldReadingRepository(
             requireVerifiedCacheScope()
         }.exceptionOrNull()?.let { return@withLock Result.failure(it) }
         val subscriber = dao.getSubscriberById(subscriberId) ?: return@withLock Result.failure(Exception("لم يتم العثور على بيانات هذا المشترك على الجهاز."))
+        if (subscriber.branchId != activeBranchId().toString()) return@withLock Result.failure(Exception("بيانات المشترك لا تتبع الفرع الحالي. حدّث القائمة قبل تسجيل القراءة."))
         val savedCycle = getSavedCycleRange()
         // Configuration can advance before Delta publishes the matching snapshot.
         // Do not use a stale UI range or a subscriber from an older cycle.
@@ -467,7 +468,9 @@ class FieldReadingRepository(
     // Payment intent must not be persisted under an identity that changed in flight.
     suspend fun savePayment(subscriberId: String, amount: Double, paymentMethod: String, notes: String): Boolean = accountScopeMutex.withLock {
         if (runCatching { requireVerifiedCacheScope() }.isFailure) return@withLock false
-        if (amount <= 0) return@withLock false
+        if (!amount.isFinite() || amount <= 0) return@withLock false
+        val subscriber = dao.getSubscriberById(subscriberId) ?: return@withLock false
+        if (subscriber.branchId != activeBranchId().toString()) return@withLock false
         dao.insertPendingPayment(PendingPaymentEntity(subscriberId = subscriberId, amount = amount, paymentMethod = paymentMethod, notes = notes, status = "pending"))
         true
     }

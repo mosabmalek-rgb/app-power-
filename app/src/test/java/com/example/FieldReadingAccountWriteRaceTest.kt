@@ -89,6 +89,25 @@ class FieldReadingAccountWriteRaceTest {
         }
     }
 
+    @Test fun localPaymentRequiresFinitePositiveAmountAndCachedSubscriberInCurrentBranch() = runBlocking {
+        authorize()
+        val repo = FieldReadingRepository(context, db.dao(), store)
+        val row = SubscriberEntity(
+            id = "15", refNumber = "S15", name = "Local", phone = "", address = "",
+            branchId = "7", lastReading = 5.0, lastReadingDate = "", balance = 0.0
+        )
+        assertFalse(repo.savePayment("15", 21.5, "CASH", "offline"))
+        db.dao().insertSubscribers(listOf(row.copy(branchId = "8")))
+        assertFalse(repo.savePayment("15", 21.5, "CASH", "offline"))
+        db.dao().insertSubscribers(listOf(row))
+        for (amount in listOf(0.0, -1.0, Double.NaN, Double.POSITIVE_INFINITY, Double.NEGATIVE_INFINITY)) {
+            assertFalse(repo.savePayment("15", amount, "CASH", "offline"))
+        }
+        assertEquals(0, db.dao().getPendingPaymentsWithStatus("pending").size)
+        assertTrue(repo.savePayment("15", 21.5, "CASH", "offline"))
+        assertEquals(1, db.dao().getPendingPaymentsWithStatus("pending").size)
+    }
+
     @Test fun staleSubscriberCycleAndStaleScreenRangeCannotCreateReading() = runBlocking {
         authorize()
         val repo = FieldReadingRepository(context, db.dao(), store)
@@ -108,6 +127,9 @@ class FieldReadingAccountWriteRaceTest {
         suspend fun save(range: CycleDateRange) = repo.saveReading(
             "15", 9.0, "", 0.0, 0.0, null, false, range
         )
+        assertTrue(save(current).isFailure)
+        assertEquals(0, db.dao().anyReadingCount())
+        db.dao().insertSubscribers(listOf(row.copy(currentCycleKey = "cycle-current", branchId = "8")))
         assertTrue(save(current).isFailure)
         assertEquals(0, db.dao().anyReadingCount())
         db.dao().insertSubscribers(listOf(row.copy(currentCycleKey = "cycle-current")))
