@@ -398,6 +398,48 @@ class FieldReadingSyncConcurrencyTest {
         assertEquals(postedReadingAt[0], postedReadingAt[1])
     }
 
+    @Test fun ambiguousPhotoAckRetainsOriginalEvidenceUntilConfirmedReplay() = runBlocking {
+        authenticate()
+        val file = java.io.File.createTempFile("reading-evidence-", ".png", context.cacheDir)
+        try {
+            val bytes = byteArrayOf(1, 2, 3, 4, 5, 6)
+            file.writeBytes(bytes)
+            db.dao().insertPendingReading(PendingReadingEntity(
+                subscriberId = "15", currentReading = 5.0,
+                readingDate = "2026-11-23 12:00", notes = "",
+                latitude = 0.0, longitude = 0.0, photoPath = file.absolutePath,
+                status = "pending", clientReferenceId = operationKey,
+                readingValueText = "5.0", readingCycleKey = "cycle-1"
+            ))
+            val requests = mutableListOf<MobileReadingRequest>()
+            scriptedReadingReply = { request ->
+                requests += request
+                MobileReadingResponse(100L, "accepted", null, false)
+            }
+            val repo = repository(fakeApi())
+            val first = withTimeout(15000) { repo.syncAllData { _, _ -> } }.getOrThrow()
+            assertEquals(0, first.synced)
+            assertEquals(1, first.retryable)
+            val held = db.dao().getPendingReadingsWithStatus("retryable").single()
+            assertEquals(file.absolutePath, held.photoPath)
+            assertArrayEquals(bytes, file.readBytes())
+            assertEquals("photo", requests.single().captureMethod)
+            assertEquals("image/png", requests.single().imageMime)
+            assertEquals(Base64.encodeToString(bytes, Base64.NO_WRAP), requests.single().imageData)
+            scriptedReadingReply = { request ->
+                requests += request
+                MobileReadingResponse(100L, "pending_review", null, true)
+            }
+            val recovered = withTimeout(15000) { repo.syncAllData { _, _ -> } }.getOrThrow()
+            assertEquals(1, recovered.synced)
+            assertEquals(2, requests.size)
+            assertEquals(requests[0], requests[1])
+            assertEquals(0, db.dao().anyReadingCount())
+        } finally {
+            file.delete()
+        }
+    }
+
     @Test fun cancelledInFlightReadingKeepsKeyAndCanBeSafelyReplayed() = runBlocking {
         val originalZone = TimeZone.getDefault()
         TimeZone.setDefault(TimeZone.getTimeZone("Asia/Gaza"))
