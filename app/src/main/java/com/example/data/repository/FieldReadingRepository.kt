@@ -661,7 +661,7 @@ class FieldReadingRepository(
                         currentMobileSessionKey() == originalSession) {
                         "Authenticated scope changed during reading upload"
                     }
-                    if (response.id > 0) { dao.updateReadingSyncState(reading.localId, "synced", reading.retryCount, null, System.currentTimeMillis()); synced++ }
+                    if (OfflineSyncPolicy.isConfirmedReading(response.id, response.status)) { dao.updateReadingSyncState(reading.localId, "synced", reading.retryCount, null, System.currentTimeMillis()); synced++ }
                     else {
                         val message = "رفض الخادم تأكيد القراءة؛ ستُعاد المحاولة تلقائياً."
                         dao.updateReadingSyncState(reading.localId, "retryable", reading.retryCount + 1, message, System.currentTimeMillis())

@@ -29,6 +29,11 @@ object ReadingValuePrecision {
 }
 
 object OfflineSyncPolicy {
+    // Sync acknowledges durable receipt, not managerial approval. A rejected
+    // or approved reading is still a known persisted reading on replay.
+    fun isConfirmedReading(id: Long, status: String?): Boolean =
+        id > 0 && status in setOf("draft", "pending_review", "approved", "rejected")
+
     /**
      * A revoked mobile session or tenant/branch entitlement terminates the
      * complete upload batch. It must not be handled as a per-reading error.
@@ -37,6 +42,9 @@ object OfflineSyncPolicy {
         httpStatus == 401 || httpStatus == 403
 
     fun forHttpStatus(statusCode: Int, errorCode: String? = null): OfflineSyncIssue {
+        if (statusCode == 503 && errorCode == "READING_OUTCOME_UNCONFIRMED") {
+            return OfflineSyncIssue("retryable", "لم يتأكد حفظ القراءة. احتفظنا بها وبصورتها وستُعاد المزامنة بنفس العملية.", errorCode)
+        }
         if (statusCode == 409 && errorCode == "READING_ALREADY_EXISTS_IN_CYCLE") {
             return OfflineSyncIssue(
                 "needs_review",
