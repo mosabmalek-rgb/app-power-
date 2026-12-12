@@ -118,7 +118,7 @@ class FieldReadingSyncConcurrencyTest {
                     COROUTINE_SUSPENDED
                 } else {
                     check(replyImmediatelyAfterFirst) { "Duplicate concurrent reading upload" }
-                    MobileReadingResponse(100L, "accepted", null, true)
+                    MobileReadingResponse(100L, "pending_review", null, true)
                 }
             }
             "getProfile" -> MobileMeResponse(
@@ -291,7 +291,7 @@ class FieldReadingSyncConcurrencyTest {
     }
 
     @After fun close() {
-        heldAck.complete(MobileReadingResponse(100L, "accepted", null, false))
+        heldAck.complete(MobileReadingResponse(100L, "pending_review", null, false))
         store.clear()
         prefs.edit().clear().commit()
         db.close()
@@ -313,7 +313,7 @@ class FieldReadingSyncConcurrencyTest {
         assertFalse("worker must wait behind manual upload", periodic.isCompleted)
         assertEquals(1, calls.get())
 
-        heldAck.complete(MobileReadingResponse(100L, "accepted", null, false))
+        heldAck.complete(MobileReadingResponse(100L, "pending_review", null, false))
         assertTrue(withTimeout(15000) { manual.await() }.isSuccess)
         val result = withTimeout(15000) { periodic.await() }
         assertTrue(result.isSuccess)
@@ -342,7 +342,7 @@ class FieldReadingSyncConcurrencyTest {
         }
         scriptedReadingReply = { request ->
             when (request.clientOperationId) {
-                accepted -> MobileReadingResponse(100L, "accepted", null, false)
+                accepted -> MobileReadingResponse(100L, "pending_review", null, false)
                 retry -> throw java.io.IOException("synthetic temporary outage")
                 conflict -> throw HttpException(Response.error<Any>(
                     409, """{"error":{"code":"READING_ALREADY_EXISTS_IN_CYCLE","message":"Synthetic duplicate"}}""".toResponseBody()))
@@ -363,7 +363,7 @@ class FieldReadingSyncConcurrencyTest {
 
         scriptedReadingReply = { request ->
             check(request.clientOperationId == retry && request.readingAt == instant)
-            MobileReadingResponse(101L, "accepted", null, true)
+            MobileReadingResponse(101L, "pending_review", null, true)
         }
         val recovered = withTimeout(15000) { repo.syncAllData { _, _ -> } }.getOrThrow()
         assertEquals(listOf(1, 0, 0, 2), listOf(recovered.synced, recovered.retryable, recovered.needsReview, recovered.remainingReview))
@@ -377,6 +377,25 @@ class FieldReadingSyncConcurrencyTest {
         assertEquals(4, calls.get())
         assertEquals(2, dao.anyReadingCount())
         assertEquals(3, deltaCalls.get())
+    }
+
+    @Test fun ambiguousReadingAckPreservesOperationUntilConfirmedReplay() = runBlocking {
+        authenticate()
+        seedPendingReading()
+        val repo = repository(fakeApi())
+        scriptedReadingReply = { MobileReadingResponse(100L, "accepted", null, false) }
+        val first = withTimeout(15000) { repo.syncAllData { _, _ -> } }.getOrThrow()
+        assertEquals(0, first.synced)
+        assertEquals(1, first.retryable)
+        val held = db.dao().getPendingReadingsWithStatus("retryable").single()
+        assertEquals(operationKey, held.clientReferenceId)
+        assertEquals(postedReadingAt.single(), held.readingAtUtc)
+        scriptedReadingReply = { MobileReadingResponse(100L, "pending_review", null, true) }
+        val recovered = withTimeout(15000) { repo.syncAllData { _, _ -> } }.getOrThrow()
+        assertEquals(1, recovered.synced)
+        assertEquals(0, db.dao().anyReadingCount())
+        assertEquals(listOf(operationKey, operationKey), postedKeys.toList())
+        assertEquals(postedReadingAt[0], postedReadingAt[1])
     }
 
     @Test fun cancelledInFlightReadingKeepsKeyAndCanBeSafelyReplayed() = runBlocking {
@@ -468,7 +487,7 @@ class FieldReadingSyncConcurrencyTest {
         assertFalse("logout must wait until upload settles", logout.isCompleted)
         assertTrue(store.isLoggedIn())
 
-        heldAck.complete(MobileReadingResponse(100L, "accepted", null, false))
+        heldAck.complete(MobileReadingResponse(100L, "pending_review", null, false))
         assertTrue(withTimeout(15000) { upload.await() }.isSuccess)
         withTimeout(15000) { logout.await() }
         assertFalse(store.isLoggedIn())
@@ -494,7 +513,7 @@ class FieldReadingSyncConcurrencyTest {
         assertTrue(waitingWorker.isCancelled)
         assertEquals(1, calls.get())
 
-        heldAck.complete(MobileReadingResponse(100L, "accepted", null, false))
+        heldAck.complete(MobileReadingResponse(100L, "pending_review", null, false))
         assertTrue(withTimeout(15000) { manual.await() }.isSuccess)
         assertEquals(0, db.dao().anyReadingCount())
         val nextWorker = withTimeout(15000) {
@@ -513,7 +532,7 @@ class FieldReadingSyncConcurrencyTest {
         val progress = mutableListOf<Int>()
         val upload = async { repo.syncAllData { percent, _ -> progress.add(percent) } }
         withTimeout(10000) { seenUpload.await() }
-        heldAck.complete(MobileReadingResponse(100L, "accepted", null, false))
+        heldAck.complete(MobileReadingResponse(100L, "pending_review", null, false))
         val result = withTimeout(15000) { upload.await() }
         assertTrue(result.isFailure)
         assertFalse("no 100% before successful Delta", progress.contains(100))
@@ -542,7 +561,7 @@ class FieldReadingSyncConcurrencyTest {
         assertFalse("manual Delta must wait for in-flight upload", manualRefresh.isCompleted)
         assertEquals(0, deltaCalls.get())
 
-        heldAck.complete(MobileReadingResponse(100L, "accepted", null, false))
+        heldAck.complete(MobileReadingResponse(100L, "pending_review", null, false))
         assertTrue(withTimeout(15000) { runningUpload.await() }.isSuccess)
         assertTrue(withTimeout(15000) { manualRefresh.await() }.isSuccess)
         assertEquals(1, calls.get())
@@ -597,7 +616,7 @@ class FieldReadingSyncConcurrencyTest {
         assertTrue(pendingManual.isCancelled)
         assertEquals(0, deltaCalls.get())
 
-        heldAck.complete(MobileReadingResponse(100L, "accepted", null, false))
+        heldAck.complete(MobileReadingResponse(100L, "pending_review", null, false))
         assertTrue(withTimeout(15000) { runningUpload.await() }.isSuccess)
         assertEquals("only uploader Delta reached API", 1, deltaCalls.get())
         assertEquals(1, calls.get())
