@@ -756,7 +756,11 @@ class FieldReadingRepository(
             flushPendingSyncEvents()
         } catch (cancelled: CancellationException) {
             throw cancelled
-        } catch (_: Exception) {
+        } catch (failure: Exception) {
+            // Authorization changes must reach the whole-batch quarantine path,
+            // even when the event is the last upload in this sync cycle.
+            if (failure is HttpException &&
+                OfflineSyncPolicy.mustAbortBatchAndQuarantine(failure.code())) throw failure
             // The durable local event remains available for a later replay.
         }
     }

@@ -72,6 +72,7 @@ class FieldReadingSyncConcurrencyTest {
     @Volatile private var scriptedReadingReply: ((MobileReadingRequest) -> MobileReadingResponse)? = null
     @Volatile private var failDelta = false
     @Volatile private var confirmSyncEvent = true
+    @Volatile private var revokeSyncEvent = false
     private val postedSyncEvents = java.util.Collections.synchronizedList(mutableListOf<MobileSyncEventRequest>())
     @Volatile private var legacyOnlyServer = false
     @Volatile private var legacyBreakSecondPage = false
@@ -186,6 +187,9 @@ class FieldReadingSyncConcurrencyTest {
             }
             "createSyncEvent" -> {
                 postedSyncEvents += args!![0] as MobileSyncEventRequest
+                if (revokeSyncEvent) throw HttpException(Response.error<Any>(
+                    403, """{"error":{"code":"BRANCH_ACCESS_DENIED"}}""".toResponseBody()
+                ))
                 MobileSyncEventResponse(if (confirmSyncEvent) 501L else 0L, confirmSyncEvent)
             }
             "logout" -> Unit
@@ -212,6 +216,18 @@ class FieldReadingSyncConcurrencyTest {
             status = "pending", clientReferenceId = operationKey,
             readingValueText = "5.0", readingCycleKey = "cycle-1"
         ))
+    }
+
+    @Test fun finalSyncEventAuthorizationDenialQuarantinesCacheAndPreservesOutbox() = runBlocking {
+        authenticate()
+        revokeSyncEvent = true
+        val repo = repository(fakeApi())
+        val result = withTimeout(15000) { repo.syncAllData { _, _ -> } }
+        assertTrue(result.isFailure)
+        assertTrue(SubscriberCacheTrust(prefs).isQuarantined())
+        assertTrue(repo.subscribersFlow.first().isEmpty())
+        assertEquals(postedSyncEvents.single().eventKey, db.dao().getPendingSyncEvents().single().eventKey)
+        assertEquals(0, calls.get())
     }
 
     @Test fun ambiguousSyncEventAcknowledgementKeepsOriginalEventForReplay() = runBlocking {
