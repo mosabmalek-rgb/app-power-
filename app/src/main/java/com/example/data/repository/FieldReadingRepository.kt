@@ -752,12 +752,21 @@ class FieldReadingRepository(
 
     private suspend fun queueSyncEvent(branchId: Long, eventType: String, status: String, summary: SyncSummary, errorCode: String? = null, errorMessage: String? = null) {
         dao.insertPendingSyncEvent(PendingSyncEventEntity(branchId = branchId, eventType = eventType, status = status, syncedCount = summary.synced, retryableCount = summary.retryable, needsReviewCount = summary.needsReview, errorCode = errorCode, errorMessage = errorMessage?.take(1500)))
-        runCatching { flushPendingSyncEvents() }
+        try {
+            flushPendingSyncEvents()
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            // The durable local event remains available for a later replay.
+        }
     }
 
     private suspend fun flushPendingSyncEvents() {
         dao.getPendingSyncEvents().forEach { event ->
-            api.createSyncEvent(MobileSyncEventRequest(event.eventKey, event.branchId, event.eventType, event.status, event.syncedCount, event.retryableCount, event.needsReviewCount, event.errorCode, event.errorMessage, BuildConfig.VERSION_NAME, deviceLabel(), epochToUtc(event.createdAt)))
+            val response = api.createSyncEvent(MobileSyncEventRequest(event.eventKey, event.branchId, event.eventType, event.status, event.syncedCount, event.retryableCount, event.needsReviewCount, event.errorCode, event.errorMessage, BuildConfig.VERSION_NAME, deviceLabel(), epochToUtc(event.createdAt)))
+            // A transport success without a persisted event identity is not
+            // an acknowledgement. Retain the original event key and payload.
+            check(response.id > 0) { "لم يتأكد حفظ سجل المزامنة؛ ستعاد المحاولة بنفس معرف الحدث." }
             dao.deletePendingSyncEvent(event.localId)
         }
     }

@@ -22,6 +22,7 @@ import com.example.data.api.MobileSessionStore
 import com.example.data.api.MobileSubscriberDeltaResponse
 import com.example.data.api.MobileSubscriberDto
 import com.example.data.api.MobileSyncEventResponse
+import com.example.data.api.MobileSyncEventRequest
 import com.example.data.api.MobileUser
 import com.example.data.repository.FieldReadingRepository
 import java.lang.reflect.Proxy
@@ -70,6 +71,8 @@ class FieldReadingSyncConcurrencyTest {
     @Volatile private var replyImmediatelyAfterFirst = false
     @Volatile private var scriptedReadingReply: ((MobileReadingRequest) -> MobileReadingResponse)? = null
     @Volatile private var failDelta = false
+    @Volatile private var confirmSyncEvent = true
+    private val postedSyncEvents = java.util.Collections.synchronizedList(mutableListOf<MobileSyncEventRequest>())
     @Volatile private var legacyOnlyServer = false
     @Volatile private var legacyBreakSecondPage = false
     @Volatile private var legacyDuplicateId = false
@@ -181,7 +184,10 @@ class FieldReadingSyncConcurrencyTest {
                     nextCursor = if (n == 1) "legacy-next" else null
                 )
             }
-            "createSyncEvent" -> MobileSyncEventResponse(501L, false)
+            "createSyncEvent" -> {
+                postedSyncEvents += args!![0] as MobileSyncEventRequest
+                MobileSyncEventResponse(if (confirmSyncEvent) 501L else 0L, confirmSyncEvent)
+            }
             "logout" -> Unit
             "toString" -> "Synthetic mobile API"
             "hashCode" -> System.identityHashCode(proxy)
@@ -206,6 +212,20 @@ class FieldReadingSyncConcurrencyTest {
             status = "pending", clientReferenceId = operationKey,
             readingValueText = "5.0", readingCycleKey = "cycle-1"
         ))
+    }
+
+    @Test fun ambiguousSyncEventAcknowledgementKeepsOriginalEventForReplay() = runBlocking {
+        authenticate()
+        confirmSyncEvent = false
+        val repo = repository(fakeApi())
+        withTimeout(15000) { repo.syncAllData { _, _ -> } }.getOrThrow()
+        val pending = db.dao().getPendingSyncEvents().single()
+        assertEquals(pending.eventKey, postedSyncEvents.single().eventKey)
+        confirmSyncEvent = true
+        withTimeout(15000) { repo.syncAllData { _, _ -> } }.getOrThrow()
+        assertEquals(0, db.dao().getPendingSyncEvents().size)
+        assertEquals(postedSyncEvents[0], postedSyncEvents[1])
+        assertEquals(0, calls.get())
     }
 
     @Test fun readingSyncReportsOutstandingPaymentsWithoutChangingTheirStatus() = runBlocking {
