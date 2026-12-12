@@ -22,10 +22,12 @@ import com.example.data.api.MobileSessionStore
 import com.example.data.api.MobileSubscriberDeltaResponse
 import com.example.data.api.MobileSubscriberDto
 import com.example.data.api.MobileSyncEventResponse
+import com.example.data.api.MobileSyncEventRequest
 import com.example.data.api.MobileUser
 import com.example.data.repository.FieldReadingRepository
 import java.lang.reflect.Proxy
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.TimeZone
 import kotlin.coroutines.Continuation
 import kotlin.coroutines.intrinsics.COROUTINE_SUSPENDED
 import kotlin.coroutines.startCoroutine
@@ -67,7 +69,10 @@ class FieldReadingSyncConcurrencyTest {
     private val seenUpload = CompletableDeferred<MobileReadingRequest>()
     private val heldAck = CompletableDeferred<MobileReadingResponse>()
     @Volatile private var replyImmediatelyAfterFirst = false
+    @Volatile private var scriptedReadingReply: ((MobileReadingRequest) -> MobileReadingResponse)? = null
     @Volatile private var failDelta = false
+    @Volatile private var confirmSyncEvent = true
+    private val postedSyncEvents = java.util.Collections.synchronizedList(mutableListOf<MobileSyncEventRequest>())
     @Volatile private var legacyOnlyServer = false
     @Volatile private var legacyBreakSecondPage = false
     @Volatile private var legacyDuplicateId = false
@@ -77,6 +82,7 @@ class FieldReadingSyncConcurrencyTest {
     @Volatile private var profileForeignIdentity = false
     @Volatile private var profileMovedBranch = false
     private val postedKeys = java.util.Collections.synchronizedList(mutableListOf<String>())
+    private val postedReadingAt = java.util.Collections.synchronizedList(mutableListOf<String>())
 
     private fun authenticate() {
         store.clear()
@@ -99,9 +105,13 @@ class FieldReadingSyncConcurrencyTest {
             "createReading" -> {
                 val request = args!![0] as MobileReadingRequest
                 postedKeys += request.clientOperationId
+                postedReadingAt += request.readingAt
                 val attempt = calls.incrementAndGet()
                 seenUpload.complete(request)
-                if (attempt == 1) {
+                val scripted = scriptedReadingReply
+                if (scripted != null) {
+                    scripted(request)
+                } else if (attempt == 1) {
                     // Suspend without blocking an Android/Coroutine thread.
                     // This continuation belongs to the original Retrofit suspend call.
                     @Suppress("UNCHECKED_CAST")
@@ -111,7 +121,7 @@ class FieldReadingSyncConcurrencyTest {
                     COROUTINE_SUSPENDED
                 } else {
                     check(replyImmediatelyAfterFirst) { "Duplicate concurrent reading upload" }
-                    MobileReadingResponse(100L, "accepted", null, true)
+                    MobileReadingResponse(100L, "pending_review", null, true)
                 }
             }
             "getProfile" -> MobileMeResponse(
@@ -174,7 +184,10 @@ class FieldReadingSyncConcurrencyTest {
                     nextCursor = if (n == 1) "legacy-next" else null
                 )
             }
-            "createSyncEvent" -> MobileSyncEventResponse(501L, false)
+            "createSyncEvent" -> {
+                postedSyncEvents += args!![0] as MobileSyncEventRequest
+                MobileSyncEventResponse(if (confirmSyncEvent) 501L else 0L, confirmSyncEvent)
+            }
             "logout" -> Unit
             "toString" -> "Synthetic mobile API"
             "hashCode" -> System.identityHashCode(proxy)
@@ -201,8 +214,104 @@ class FieldReadingSyncConcurrencyTest {
         ))
     }
 
+    @Test fun ambiguousSyncEventAcknowledgementKeepsOriginalEventForReplay() = runBlocking {
+        authenticate()
+        confirmSyncEvent = false
+        val repo = repository(fakeApi())
+        withTimeout(15000) { repo.syncAllData { _, _ -> } }.getOrThrow()
+        val pending = db.dao().getPendingSyncEvents().single()
+        assertEquals(pending.eventKey, postedSyncEvents.single().eventKey)
+        confirmSyncEvent = true
+        withTimeout(15000) { repo.syncAllData { _, _ -> } }.getOrThrow()
+        assertEquals(0, db.dao().getPendingSyncEvents().size)
+        assertEquals(postedSyncEvents[0], postedSyncEvents[1])
+        assertEquals(0, calls.get())
+    }
+
+    @Test fun readingSyncReportsOutstandingPaymentsWithoutChangingTheirStatus() = runBlocking {
+        authenticate()
+        val pending = PendingPaymentEntity(
+            subscriberId = "15", amount = 21.5, paymentMethod = "CASH",
+            notes = "local payment", status = "pending", clientReferenceId = "pending-payment-reference"
+        )
+        db.dao().insertPendingPayment(pending)
+        db.dao().insertPendingPayment(pending.copy(status = "failed", clientReferenceId = "failed-payment-reference"))
+        db.dao().insertPendingPayment(pending.copy(status = "synced", clientReferenceId = "synced-payment-reference"))
+        val result = withTimeout(15000) { repository(fakeApi()).syncAllData { _, _ -> } }
+        val summary = result.getOrThrow()
+        assertEquals(0, summary.synced)
+        assertEquals(2, summary.outstandingPayments)
+        assertTrue(summary.message().contains("2"))
+        assertTrue(summary.message().contains("للمراجعة الإدارية فقط"))
+        assertEquals(3, db.dao().anyPaymentCount())
+        assertEquals("pending-payment-reference", db.dao().getPendingPaymentsWithStatus("pending").single().clientReferenceId)
+        assertEquals("failed-payment-reference", db.dao().getPendingPaymentsWithStatus("failed").single().clientReferenceId)
+        assertEquals("synced-payment-reference", db.dao().getPendingPaymentsWithStatus("synced").single().clientReferenceId)
+        assertEquals(0, calls.get())
+    }
+
+    // Exercise the production Room query and @Transaction, not a mock DAO.
+    @Test fun legacyFinalMinuteBlocksDuplicateInRoom() = runBlocking {
+        val dao = db.dao()
+        val cycle = com.example.data.ReadingCycleCalculator.fromServerBounds(
+            com.example.data.ReadingCycleType.MONTHLY, "cycle-test",
+            "2026-12-07T08:09:00Z", "2026-12-07T08:10:30.000001Z", "test", "UTC"
+        )!!
+        val (start, end) = com.example.data.ReadingCycleCalculator.legacyDuplicateSearchBounds(cycle)
+        assertEquals("2026-12-07 08:09", start)
+        assertEquals("2026-12-07 08:11", end)
+        fun reading(subscriber: String, date: String, key: String?, status: String = "pending") =
+            PendingReadingEntity(subscriberId = subscriber, currentReading = 5.0,
+                readingDate = date, notes = "", latitude = 0.0, longitude = 0.0,
+                photoPath = null, status = status, readingCycleKey = key)
+        // Existing local readings must block regardless of sync status.
+        for (status in listOf("pending", "syncing", "retryable", "needs_review", "synced")) {
+            val id = "legacy-$status"
+            val original = reading(id, "2026-12-07 08:10", null, status)
+            dao.insertPendingReading(original)
+            assertFalse(status, dao.insertPendingReadingIfNoReadingInCycle(
+                reading(id, "2026-12-07 08:09", "cycle-test"), "cycle-test", start, end))
+            val remaining = dao.getReadingsForSubscriber(id)
+            assertEquals(1, remaining.size)
+            assertEquals(original.clientReferenceId, remaining.single().clientReferenceId)
+            assertEquals(status, remaining.single().status)
+        }
+        // Adjacent cycle or another subscriber does not block a valid insert.
+        dao.insertPendingReading(reading("adjacent", "2026-12-07 08:11", null))
+        dao.insertPendingReading(reading("adjacent", "2026-12-07 08:10", "other-cycle"))
+        assertTrue(dao.insertPendingReadingIfNoReadingInCycle(
+            reading("adjacent", "2026-12-07 08:10", "cycle-test"), "cycle-test", start, end))
+        assertEquals(3, dao.getReadingsForSubscriber("adjacent").size)
+        assertTrue(dao.insertPendingReadingIfNoReadingInCycle(
+            reading("unrelated", "2026-12-07 08:10", "cycle-test"), "cycle-test", start, end))
+    }
+
+    @Test fun competingRoomTransactionsAllowOnlyOneReadingPerCycle() = runBlocking {
+        val dao = db.dao()
+        val first = PendingReadingEntity(subscriberId = "race", currentReading = 5.0,
+            readingDate = "2026-12-07 08:10", notes = "", latitude = 0.0, longitude = 0.0,
+            photoPath = null, status = "pending", readingCycleKey = "cycle-test")
+        val second = first.copy(currentReading = 6.0, clientReferenceId = "second-operation")
+        val start = "2026-12-07 08:09"
+        val end = "2026-12-07 08:11"
+        val gate = CompletableDeferred<Unit>()
+        val a = async(kotlinx.coroutines.Dispatchers.Default) {
+            gate.await()
+            dao.insertPendingReadingIfNoReadingInCycle(first, "cycle-test", start, end)
+        }
+        val b = async(kotlinx.coroutines.Dispatchers.Default) {
+            gate.await()
+            dao.insertPendingReadingIfNoReadingInCycle(second, "cycle-test", start, end)
+        }
+        gate.complete(Unit)
+        val results = withTimeout(15000) { listOf(a.await(), b.await()) }
+        assertEquals(1, results.count { it })
+        val saved = dao.getReadingsForSubscriber("race").single()
+        assertEquals(if (results[0]) first.clientReferenceId else second.clientReferenceId, saved.clientReferenceId)
+    }
+
     @After fun close() {
-        heldAck.complete(MobileReadingResponse(100L, "accepted", null, false))
+        heldAck.complete(MobileReadingResponse(100L, "pending_review", null, false))
         store.clear()
         prefs.edit().clear().commit()
         db.close()
@@ -224,7 +333,7 @@ class FieldReadingSyncConcurrencyTest {
         assertFalse("worker must wait behind manual upload", periodic.isCompleted)
         assertEquals(1, calls.get())
 
-        heldAck.complete(MobileReadingResponse(100L, "accepted", null, false))
+        heldAck.complete(MobileReadingResponse(100L, "pending_review", null, false))
         assertTrue(withTimeout(15000) { manual.await() }.isSuccess)
         val result = withTimeout(15000) { periodic.await() }
         assertTrue(result.isSuccess)
@@ -234,7 +343,127 @@ class FieldReadingSyncConcurrencyTest {
         assertEquals("Worker still polls Delta with an empty outbox", 2, deltaCalls.get())
     }
 
+    @Test fun mixedReadingBatchRetriesOnlyTransientFailureAndKeepsReviewBacklogVisible() = runBlocking {
+        authenticate()
+        val dao = db.dao()
+        val accepted = "mixed-accepted"
+        val retry = "mixed-retry"
+        val conflict = "mixed-conflict"
+        val prior = "mixed-prior-review"
+        val instant = "2026-11-23T10:00:00.000Z"
+        for ((index, key) in listOf(accepted, retry, conflict, prior).withIndex()) {
+            dao.insertPendingReading(PendingReadingEntity(
+                subscriberId = (15 + index).toString(), currentReading = 5.0,
+                readingDate = "2026-11-23 12:00", notes = "", latitude = 0.0, longitude = 0.0,
+                photoPath = null, status = if (key == prior) "needs_review" else "pending",
+                clientReferenceId = key, readingValueText = "5.0", readingCycleKey = "cycle-1",
+                readingAtUtc = instant
+            ))
+        }
+        scriptedReadingReply = { request ->
+            when (request.clientOperationId) {
+                accepted -> MobileReadingResponse(100L, "pending_review", null, false)
+                retry -> throw java.io.IOException("synthetic temporary outage")
+                conflict -> throw HttpException(Response.error<Any>(
+                    409, """{"error":{"code":"READING_ALREADY_EXISTS_IN_CYCLE","message":"Synthetic duplicate"}}""".toResponseBody()))
+                else -> error("Unexpected reading")
+            }
+        }
+        val repo = repository(fakeApi())
+        val first = withTimeout(15000) { repo.syncAllData { _, _ -> } }.getOrThrow()
+        assertEquals(listOf(1, 1, 1, 2), listOf(first.synced, first.retryable, first.needsReview, first.remainingReview))
+        assertEquals(setOf(accepted, retry, conflict), postedKeys.toSet())
+        assertEquals(3, calls.get())
+        val retryRow = dao.getPendingReadingsWithStatus("retryable").single()
+        assertEquals(retry, retryRow.clientReferenceId)
+        assertEquals(instant, retryRow.readingAtUtc)
+        val held = dao.getPendingReadingsWithStatus("needs_review").associateBy { it.clientReferenceId }
+        assertEquals(setOf(conflict, prior), held.keys)
+        assertEquals(3, dao.anyReadingCount())
+
+        scriptedReadingReply = { request ->
+            check(request.clientOperationId == retry && request.readingAt == instant)
+            MobileReadingResponse(101L, "pending_review", null, true)
+        }
+        val recovered = withTimeout(15000) { repo.syncAllData { _, _ -> } }.getOrThrow()
+        assertEquals(listOf(1, 0, 0, 2), listOf(recovered.synced, recovered.retryable, recovered.needsReview, recovered.remainingReview))
+        assertEquals(4, calls.get())
+        assertEquals(retry, postedKeys.last())
+        assertEquals(held, dao.getPendingReadingsWithStatus("needs_review").associateBy { it.clientReferenceId })
+        val emptyUpload = withTimeout(15000) { repo.syncAllData { _, _ -> } }.getOrThrow()
+        assertEquals(0, emptyUpload.synced)
+        assertEquals(2, emptyUpload.remainingReview)
+        assertTrue(emptyUpload.message().contains("2 قراءة تحتاج مراجعة"))
+        assertEquals(4, calls.get())
+        assertEquals(2, dao.anyReadingCount())
+        assertEquals(3, deltaCalls.get())
+    }
+
+    @Test fun ambiguousReadingAckPreservesOperationUntilConfirmedReplay() = runBlocking {
+        authenticate()
+        seedPendingReading()
+        val repo = repository(fakeApi())
+        scriptedReadingReply = { MobileReadingResponse(100L, "accepted", null, false) }
+        val first = withTimeout(15000) { repo.syncAllData { _, _ -> } }.getOrThrow()
+        assertEquals(0, first.synced)
+        assertEquals(1, first.retryable)
+        val held = db.dao().getPendingReadingsWithStatus("retryable").single()
+        assertEquals(operationKey, held.clientReferenceId)
+        assertEquals(postedReadingAt.single(), held.readingAtUtc)
+        scriptedReadingReply = { MobileReadingResponse(100L, "pending_review", null, true) }
+        val recovered = withTimeout(15000) { repo.syncAllData { _, _ -> } }.getOrThrow()
+        assertEquals(1, recovered.synced)
+        assertEquals(0, db.dao().anyReadingCount())
+        assertEquals(listOf(operationKey, operationKey), postedKeys.toList())
+        assertEquals(postedReadingAt[0], postedReadingAt[1])
+    }
+
+    @Test fun ambiguousPhotoAckRetainsOriginalEvidenceUntilConfirmedReplay() = runBlocking {
+        authenticate()
+        val file = java.io.File.createTempFile("reading-evidence-", ".png", context.cacheDir)
+        try {
+            val bytes = byteArrayOf(1, 2, 3, 4, 5, 6)
+            file.writeBytes(bytes)
+            db.dao().insertPendingReading(PendingReadingEntity(
+                subscriberId = "15", currentReading = 5.0,
+                readingDate = "2026-11-23 12:00", notes = "",
+                latitude = 0.0, longitude = 0.0, photoPath = file.absolutePath,
+                status = "pending", clientReferenceId = operationKey,
+                readingValueText = "5.0", readingCycleKey = "cycle-1"
+            ))
+            val requests = mutableListOf<MobileReadingRequest>()
+            scriptedReadingReply = { request ->
+                requests += request
+                MobileReadingResponse(100L, "accepted", null, false)
+            }
+            val repo = repository(fakeApi())
+            val first = withTimeout(15000) { repo.syncAllData { _, _ -> } }.getOrThrow()
+            assertEquals(0, first.synced)
+            assertEquals(1, first.retryable)
+            val held = db.dao().getPendingReadingsWithStatus("retryable").single()
+            assertEquals(file.absolutePath, held.photoPath)
+            assertArrayEquals(bytes, file.readBytes())
+            assertEquals("photo", requests.single().captureMethod)
+            assertEquals("image/png", requests.single().imageMime)
+            assertEquals(Base64.encodeToString(bytes, Base64.NO_WRAP), requests.single().imageData)
+            scriptedReadingReply = { request ->
+                requests += request
+                MobileReadingResponse(100L, "pending_review", null, true)
+            }
+            val recovered = withTimeout(15000) { repo.syncAllData { _, _ -> } }.getOrThrow()
+            assertEquals(1, recovered.synced)
+            assertEquals(2, requests.size)
+            assertEquals(requests[0], requests[1])
+            assertEquals(0, db.dao().anyReadingCount())
+        } finally {
+            file.delete()
+        }
+    }
+
     @Test fun cancelledInFlightReadingKeepsKeyAndCanBeSafelyReplayed() = runBlocking {
+        val originalZone = TimeZone.getDefault()
+        TimeZone.setDefault(TimeZone.getTimeZone("Asia/Gaza"))
+        try {
         authenticate()
         seedPendingReading()
         val api = fakeApi()
@@ -245,14 +474,59 @@ class FieldReadingSyncConcurrencyTest {
         interrupted.cancelAndJoin()
         val retriable = db.dao().getPendingReadingsWithStatus("retryable").single()
         assertEquals(operationKey, retriable.clientReferenceId)
+        assertEquals(postedReadingAt.single(), retriable.readingAtUtc)
         assertEquals(1, calls.get())
 
+        TimeZone.setDefault(TimeZone.getTimeZone("UTC"))
         replyImmediatelyAfterFirst = true
         val recovered = withTimeout(15000) { repo.syncAllData { _, _ -> } }
         assertTrue(recovered.isSuccess)
         assertEquals(2, calls.get())
         assertEquals(listOf(operationKey, operationKey), postedKeys.toList())
+        assertEquals("timezone change must not alter a pinned retry", postedReadingAt[0], postedReadingAt[1])
         assertEquals(0, db.dao().anyReadingCount())
+        } finally {
+            TimeZone.setDefault(originalZone)
+        }
+    }
+
+    @Test fun previouslyAttemptedLegacyReadingIsHeldForReconciliation() = runBlocking {
+        authenticate()
+        db.dao().insertPendingReading(PendingReadingEntity(
+            subscriberId = "15", currentReading = 5.0,
+            readingDate = "2026-11-23 12:00", notes = "",
+            latitude = 0.0, longitude = 0.0, photoPath = null,
+            status = "retryable", retryCount = 1, clientReferenceId = operationKey,
+            readingValueText = "5.0", readingCycleKey = "cycle-1"
+        ))
+        val result = repository(fakeApi()).syncAllData { _, _ -> }
+        assertTrue(result.isSuccess)
+        assertEquals("ambiguous legacy operation must not be resent", 0, calls.get())
+        val held = db.dao().getPendingReadingsWithStatus("needs_review").single()
+        assertEquals(operationKey, held.clientReferenceId)
+        assertNull(held.readingAtUtc)
+    }
+
+    @Test fun invalidUnattemptedLegacyDatesAreHeldWithoutUploadOrInventedInstant() = runBlocking {
+        authenticate()
+        val invalidDates = listOf("2026-11-31 12:00", "2026-11-23 12:00 extra", "invalid")
+        invalidDates.forEachIndexed { index, value ->
+            db.dao().insertPendingReading(PendingReadingEntity(
+                subscriberId = "15", currentReading = 5.0,
+                readingDate = value, notes = "",
+                latitude = 0.0, longitude = 0.0, photoPath = null,
+                status = "pending", clientReferenceId = "$operationKey-invalid-$index",
+                readingValueText = "5.0", readingCycleKey = "cycle-1"
+            ))
+        }
+        val result = withTimeout(15000) { repository(fakeApi()).syncAllData { _, _ -> } }
+        assertTrue(result.exceptionOrNull()?.message.orEmpty(), result.isSuccess)
+        assertEquals(0, calls.get())
+        val held = db.dao().getPendingReadingsWithStatus("needs_review")
+        assertEquals(invalidDates.toSet(), held.map { it.readingDate }.toSet())
+        assertTrue(held.all { it.readingAtUtc == null })
+        assertEquals(invalidDates.indices.map { "$operationKey-invalid-$it" }.toSet(),
+            held.map { it.clientReferenceId }.toSet())
     }
 
     @Test fun logoutWaitsForActiveUploadAndPreservesUnsentOfflineOutbox() = runBlocking {
@@ -275,7 +549,7 @@ class FieldReadingSyncConcurrencyTest {
         assertFalse("logout must wait until upload settles", logout.isCompleted)
         assertTrue(store.isLoggedIn())
 
-        heldAck.complete(MobileReadingResponse(100L, "accepted", null, false))
+        heldAck.complete(MobileReadingResponse(100L, "pending_review", null, false))
         assertTrue(withTimeout(15000) { upload.await() }.isSuccess)
         withTimeout(15000) { logout.await() }
         assertFalse(store.isLoggedIn())
@@ -301,7 +575,7 @@ class FieldReadingSyncConcurrencyTest {
         assertTrue(waitingWorker.isCancelled)
         assertEquals(1, calls.get())
 
-        heldAck.complete(MobileReadingResponse(100L, "accepted", null, false))
+        heldAck.complete(MobileReadingResponse(100L, "pending_review", null, false))
         assertTrue(withTimeout(15000) { manual.await() }.isSuccess)
         assertEquals(0, db.dao().anyReadingCount())
         val nextWorker = withTimeout(15000) {
@@ -320,13 +594,19 @@ class FieldReadingSyncConcurrencyTest {
         val progress = mutableListOf<Int>()
         val upload = async { repo.syncAllData { percent, _ -> progress.add(percent) } }
         withTimeout(10000) { seenUpload.await() }
-        heldAck.complete(MobileReadingResponse(100L, "accepted", null, false))
+        heldAck.complete(MobileReadingResponse(100L, "pending_review", null, false))
         val result = withTimeout(15000) { upload.await() }
         assertTrue(result.isFailure)
         assertFalse("no 100% before successful Delta", progress.contains(100))
         val confirmed = db.dao().getPendingReadingsWithStatus("synced").single()
         assertEquals(operationKey, confirmed.clientReferenceId)
         assertEquals(1, calls.get())
+
+        failDelta = false
+        val recovered = withTimeout(15000) { repo.syncAllData { _, _ -> } }
+        assertTrue(recovered.exceptionOrNull()?.message.orEmpty(), recovered.isSuccess)
+        assertEquals("previously acknowledged reading must not be posted again", 1, calls.get())
+        assertEquals("successful recovery compacts acknowledged rows", 0, db.dao().anyReadingCount())
     }
 
     @Test fun manualRefreshWaitsForWorkerUploadAndCannotPublishMidFlight() = runBlocking {
@@ -343,7 +623,7 @@ class FieldReadingSyncConcurrencyTest {
         assertFalse("manual Delta must wait for in-flight upload", manualRefresh.isCompleted)
         assertEquals(0, deltaCalls.get())
 
-        heldAck.complete(MobileReadingResponse(100L, "accepted", null, false))
+        heldAck.complete(MobileReadingResponse(100L, "pending_review", null, false))
         assertTrue(withTimeout(15000) { runningUpload.await() }.isSuccess)
         assertTrue(withTimeout(15000) { manualRefresh.await() }.isSuccess)
         assertEquals(1, calls.get())
@@ -398,7 +678,7 @@ class FieldReadingSyncConcurrencyTest {
         assertTrue(pendingManual.isCancelled)
         assertEquals(0, deltaCalls.get())
 
-        heldAck.complete(MobileReadingResponse(100L, "accepted", null, false))
+        heldAck.complete(MobileReadingResponse(100L, "pending_review", null, false))
         assertTrue(withTimeout(15000) { runningUpload.await() }.isSuccess)
         assertEquals("only uploader Delta reached API", 1, deltaCalls.get())
         assertEquals(1, calls.get())

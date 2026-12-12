@@ -61,6 +61,25 @@ class OfflineSyncPolicyTest {
     }
 
     @Test
+    fun `only known persisted reading responses confirm sync`() {
+        for (status in listOf("draft", "pending_review", "approved", "rejected")) {
+            assertTrue(OfflineSyncPolicy.isConfirmedReading(601, status))
+        }
+        for (status in listOf(null, "", "unknown", "retryable", "success")) {
+            assertFalse(OfflineSyncPolicy.isConfirmedReading(601, status))
+        }
+        assertFalse(OfflineSyncPolicy.isConfirmedReading(0, "pending_review"))
+    }
+
+    @Test
+    fun `unconfirmed write stays retryable with original diagnostic code`() {
+        val issue = OfflineSyncPolicy.forHttpStatus(503, "READING_OUTCOME_UNCONFIRMED")
+        assertEquals("retryable", issue.status)
+        assertEquals("READING_OUTCOME_UNCONFIRMED", issue.errorCode)
+        assertFalse(OfflineSyncPolicy.mustAbortBatchAndQuarantine(503))
+    }
+
+    @Test
     fun `server failure remains retryable`() {
         assertEquals("retryable", OfflineSyncPolicy.forHttpStatus(503).status)
     }

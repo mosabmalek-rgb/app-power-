@@ -26,6 +26,7 @@ fun SyncScreen(
     onBack: () -> Unit
 ) {
     val pendingReadings by viewModel.pendingReadings.collectAsState()
+    val pendingPayments by viewModel.pendingPayments.collectAsState()
     val syncProgress by viewModel.syncProgress.collectAsState()
     val syncStatusMessage by viewModel.syncStatusMessage.collectAsState()
     val isSyncing by viewModel.isSyncing.collectAsState()
@@ -33,6 +34,7 @@ fun SyncScreen(
     val pendingReadingsCount = pendingReadings.count { it.status == "pending" || it.status == "syncing" }
     val retryableReadings = pendingReadings.filter { it.status == "retryable" }
     val needsReviewReadings = pendingReadings.filter { it.status == "needs_review" }
+    val outstandingPayments = pendingPayments.count { it.status != "synced" }
     val totalPending = pendingReadingsCount + retryableReadings.size + needsReviewReadings.size
 
     Scaffold(
@@ -78,6 +80,15 @@ fun SyncScreen(
                     SyncQueueRow(label = "عدد قراءات المشتركين المعلقة", value = pendingReadingsCount.toString(), color = MaterialTheme.colorScheme.primary)
                     SyncQueueRow(label = "إعادة محاولة تلقائية", value = retryableReadings.size.toString(), color = MaterialTheme.colorScheme.tertiary)
                     SyncQueueRow(label = "تحتاج مراجعة الفني", value = needsReviewReadings.size.toString(), color = MaterialTheme.colorScheme.error)
+                    if (outstandingPayments > 0) {
+                        SyncQueueRow(label = "سجلات دفعات قديمة للمراجعة", value = outstandingPayments.toString(), color = MaterialTheme.colorScheme.error)
+                        Text(
+                            "التطبيق مخصص للقراءات فقط. السجلات المالية القديمة محفوظة دون ترحيل أو حذف؛ راجع الإدارة.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.error,
+                            modifier = Modifier.testTag("outstanding_payment_notice")
+                        )
+                    }
                     SyncQueueRow(label = "عدد الصور والملفات المرفقة", value = pendingReadings.count { it.photoPath != null && it.status != "synced" }.toString(), color = MaterialTheme.colorScheme.secondary)
                     
                     Divider()
@@ -87,7 +98,7 @@ fun SyncScreen(
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Text("إجمالي العمليات المعلقة بالتطبيق", fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                        Text("إجمالي القراءات المعلقة", fontWeight = FontWeight.Bold, fontSize = 13.sp)
                         Text(
                             text = "$totalPending عملية",
                             fontWeight = FontWeight.Bold,
@@ -116,7 +127,7 @@ fun SyncScreen(
                     } else {
                         Icon(Icons.Default.CloudUpload, contentDescription = null)
                         Spacer(modifier = Modifier.width(8.dp))
-                        Text("مزامنة وإرسال للمنصة الآن", fontWeight = FontWeight.Bold, fontSize = 16.sp)
+                        Text("مزامنة القراءات وتحديث المشتركين", fontWeight = FontWeight.Bold, fontSize = 16.sp)
                     }
                 }
             } else {
@@ -132,8 +143,8 @@ fun SyncScreen(
                         Icon(Icons.Default.CloudDone, contentDescription = null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(32.dp))
                         Spacer(modifier = Modifier.width(16.dp))
                         Column {
-                            Text("كل البيانات متزامنة بالكامل", fontWeight = FontWeight.Bold, fontSize = 14.sp, color = MaterialTheme.colorScheme.primary)
-                            Text("لقد قمت بمزامنة وترحيل كافة العمليات بنجاح.", fontSize = 11.sp, color = MaterialTheme.colorScheme.primary.copy(alpha = 0.8f))
+                            Text("لا توجد قراءات معلقة في القائمة الحالية", fontWeight = FontWeight.Bold, fontSize = 14.sp, color = MaterialTheme.colorScheme.primary)
+                            Text("لا يمثل ذلك تأكيداً مستقلاً لترحيل جميع البيانات إلى المنصة.", fontSize = 11.sp, color = MaterialTheme.colorScheme.primary.copy(alpha = 0.8f))
                         }
                     }
                 }

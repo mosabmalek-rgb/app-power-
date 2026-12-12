@@ -170,6 +170,23 @@ interface FieldReadingDao {
     @Query("SELECT * FROM pending_readings WHERE status = :status ORDER BY createdAt DESC")
     suspend fun getPendingReadingsWithStatus(status: String): List<PendingReadingEntity>
 
+    @Query("SELECT COUNT(*) FROM pending_readings WHERE status = :status")
+    suspend fun readingCountWithStatus(status: String): Int
+
+    @Query("SELECT readingAtUtc FROM pending_readings WHERE localId = :localId LIMIT 1")
+    suspend fun getReadingAtUtc(localId: Int): String?
+
+    @Query("UPDATE pending_readings SET readingAtUtc = :utc WHERE localId = :localId AND readingAtUtc IS NULL")
+    suspend fun pinReadingAtUtcIfMissing(localId: Int, utc: String): Int
+
+    @Transaction
+    suspend fun getOrPinReadingAtUtc(localId: Int, legacyUtc: String): String {
+        val pinned = getReadingAtUtc(localId)
+        if (pinned != null) return pinned
+        pinReadingAtUtcIfMissing(localId, legacyUtc)
+        return requireNotNull(getReadingAtUtc(localId))
+    }
+
     @Query("SELECT * FROM pending_readings WHERE subscriberId = :subscriberId")
     suspend fun getReadingsForSubscriber(subscriberId: String): List<PendingReadingEntity>
 
@@ -232,6 +249,9 @@ interface FieldReadingDao {
 
     @Query("SELECT * FROM pending_payments WHERE status = :status ORDER BY createdAt DESC")
     suspend fun getPendingPaymentsWithStatus(status: String): List<PendingPaymentEntity>
+
+    @Query("SELECT * FROM pending_payments WHERE clientReferenceId = :reference")
+    suspend fun paymentsForReference(reference: String): List<PendingPaymentEntity>
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertPendingPayment(payment: PendingPaymentEntity): Long

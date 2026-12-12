@@ -32,7 +32,6 @@ import androidx.compose.ui.unit.sp
 import com.example.ui.FieldReadingViewModel
 import com.example.data.ProfileImageUtils
 import com.example.data.PendingReadingEntity
-import com.example.data.PendingPaymentEntity
 import com.example.data.ReadingCycleCalculator
 import com.example.data.SubscriberCycleFilter
 import com.example.data.SubscriberEntity
@@ -78,7 +77,8 @@ fun DashboardScreen(
     val unresolvedPaymentCount = com.example.data.SyncQueueStatusPolicy.countUnresolved(
         pendingPayments.asSequence().map { it.status }.asIterable()
     )
-    val totalPending = unresolvedReadingCount + unresolvedPaymentCount
+    // Legacy financial records are not a reading sync task. Keep a separate notice.
+    val totalPending = unresolvedReadingCount
 
     // Calculate readings done today
     val todayDateString = java.text.SimpleDateFormat("yyyy-MM-dd", java.util.Locale.getDefault()).format(java.util.Date())
@@ -362,25 +362,26 @@ fun DashboardScreen(
                         val statusBg = when {
                             !isOnline -> Color(0x33F44336)
                             isSyncing -> Color(0x332196F3)
-                            totalPending > 0 -> Color(0x33FF9800)
+                            totalPending > 0 || unresolvedPaymentCount > 0 -> Color(0x33FF9800)
                             else -> Color(0x334CAF50)
                         }
                         val statusText = when {
                             !isOnline -> "غير متصل"
                             isSyncing -> "جاري المزامنة..."
-                            totalPending > 0 -> "متصل — توجد عمليات غير مكتملة ($totalPending)"
+                            totalPending > 0 -> "متصل — توجد قراءات غير مكتملة ($totalPending)"
+                            unresolvedPaymentCount > 0 -> "متصل — سجلات مالية قديمة للمراجعة"
                             else -> "الإنترنت متصل"
                         }
                         val statusBorder = when {
                             !isOnline -> Color(0x66F44336)
                             isSyncing -> Color(0x662196F3)
-                            totalPending > 0 -> Color(0x66FF9800)
+                            totalPending > 0 || unresolvedPaymentCount > 0 -> Color(0x66FF9800)
                             else -> Color(0x664CAF50)
                         }
                         val statusDotColor = when {
                             !isOnline -> Color(0xFFF44336)
                             isSyncing -> Color(0xFF2196F3)
-                            totalPending > 0 -> Color(0xFFFF9800)
+                            totalPending > 0 || unresolvedPaymentCount > 0 -> Color(0xFFFF9800)
                             else -> Color(0xFF4CAF50)
                         }
 
