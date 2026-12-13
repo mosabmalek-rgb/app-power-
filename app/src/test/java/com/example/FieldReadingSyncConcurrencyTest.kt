@@ -413,6 +413,11 @@ class FieldReadingSyncConcurrencyTest {
         assertEquals(4, calls.get())
         assertEquals(2, dao.anyReadingCount())
         assertEquals(3, deltaCalls.get())
+        // Report unresolved local reviews even when this attempt posts no
+        // new review failures. Preserve per-attempt counters for auditing.
+        val cycles = postedSyncEvents.filter { it.eventType == "sync_cycle" }
+        assertEquals(listOf("needs_review", "needs_review", "needs_review"), cycles.map { it.status })
+        assertEquals(listOf(1, 0, 0), cycles.map { it.needsReviewCount })
     }
 
     @Test fun ambiguousReadingAckPreservesOperationUntilConfirmedReplay() = runBlocking {

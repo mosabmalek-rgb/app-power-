@@ -48,6 +48,14 @@ data class SyncSummary(
     val outstandingPayments: Int = 0,
     val remainingReview: Int = needsReview
 ) {
+    // The cycle status describes the outstanding review backlog; event counts
+    // continue to describe new outcomes of this attempt for audit accuracy.
+    fun cycleStatus(): String = when {
+        needsReview > 0 || remainingReview > 0 -> "needs_review"
+        retryable > 0 -> "partial"
+        else -> "success"
+    }
+
     fun message(): String {
         val readings = "تمت مزامنة $synced قراءة. بقيت $retryable قراءة ستُعاد محاولتها تلقائياً، و$remainingReview قراءة تحتاج مراجعة الفني."
         return if (outstandingPayments > 0) "$readings توجد $outstandingPayments دفعة قديمة محفوظة محلياً للمراجعة الإدارية فقط." else readings
@@ -622,7 +630,7 @@ class FieldReadingRepository(
                 refreshSubscribersWithinUploadLock().getOrThrow()
                 val summary = SyncSummary(0, 0, 0, dao.outstandingPaymentCount(),
                     remainingReview = dao.readingCountWithStatus("needs_review"))
-                queueSyncEvent(branchId, "sync_cycle", "success", summary)
+                queueSyncEvent(branchId, "sync_cycle", summary.cycleStatus(), summary)
                 // A previous upload may have been acknowledged before its Delta
                 // refresh failed. Compact those rows only after a verified refresh
                 // and persisted sync event, without posting them again.
@@ -714,7 +722,7 @@ class FieldReadingRepository(
             // new outcomes in this attempt. Sync-event counts remain per attempt.
             val summary = SyncSummary(synced, retryable, needsReview, dao.outstandingPaymentCount(),
                 remainingReview = dao.readingCountWithStatus("needs_review"))
-            queueSyncEvent(branchId, "sync_cycle", when { needsReview > 0 -> "needs_review"; retryable > 0 -> "partial"; else -> "success" }, summary)
+            queueSyncEvent(branchId, "sync_cycle", summary.cycleStatus(), summary)
             // Compact only after verified Delta and persisted sync event. Do not
             // announce 100% if the final local cleanup fails.
             dao.clearSyncedReadings()
