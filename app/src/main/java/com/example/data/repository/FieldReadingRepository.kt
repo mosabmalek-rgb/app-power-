@@ -615,7 +615,9 @@ class FieldReadingRepository(
             }
             val branchId = activeBranchId()
             if (branchId <= 0) throw IllegalStateException("حدّث قائمة المشتركين أولاً لتحديد الفرع المسموح.")
-            flushPendingSyncEvents()
+            // Diagnostic delivery is independently replayable. A transient
+            // failure must not block the field reader's primary reading upload.
+            flushPendingSyncEventsBestEffort()
             // A process can die after status becomes "syncing", before the server ack.
             // Always replay with the SAME clientReferenceId: server idempotency resolves
             // both accepted-but-unacknowledged and not-yet-accepted operations.
@@ -760,6 +762,10 @@ class FieldReadingRepository(
 
     private suspend fun queueSyncEvent(branchId: Long, eventType: String, status: String, summary: SyncSummary, errorCode: String? = null, errorMessage: String? = null) {
         dao.insertPendingSyncEvent(PendingSyncEventEntity(branchId = branchId, eventType = eventType, status = status, syncedCount = summary.synced, retryableCount = summary.retryable, needsReviewCount = summary.needsReview, errorCode = errorCode, errorMessage = errorMessage?.take(1500)))
+        flushPendingSyncEventsBestEffort()
+    }
+
+    private suspend fun flushPendingSyncEventsBestEffort() {
         try {
             flushPendingSyncEvents()
         } catch (cancelled: CancellationException) {

@@ -244,6 +244,26 @@ class FieldReadingSyncConcurrencyTest {
         assertEquals(0, calls.get())
     }
 
+    @Test fun pendingDiagnosticFailureDoesNotBlockReadingUpload() = runBlocking {
+        authenticate()
+        confirmSyncEvent = false
+        val repo = repository(fakeApi())
+        withTimeout(15000) { repo.syncAllData { _, _ -> } }.getOrThrow()
+        val originalEvent = db.dao().getPendingSyncEvents().single()
+        seedPendingReading()
+        scriptedReadingReply = { MobileReadingResponse(100L, "pending_review", null, true) }
+        val summary = withTimeout(15000) { repo.syncAllData { _, _ -> } }.getOrThrow()
+        assertEquals(1, summary.synced)
+        assertEquals(1, calls.get())
+        assertEquals(listOf(operationKey), postedKeys.toList())
+        assertTrue(db.dao().getPendingSyncEvents().any { it.eventKey == originalEvent.eventKey })
+        assertTrue(postedSyncEvents.filter { it.eventKey == originalEvent.eventKey }.all { it == postedSyncEvents.first() })
+        confirmSyncEvent = true
+        withTimeout(15000) { repo.syncAllData { _, _ -> } }.getOrThrow()
+        assertTrue(db.dao().getPendingSyncEvents().isEmpty())
+        assertEquals(1, calls.get())
+    }
+
     @Test fun readingSyncReportsOutstandingPaymentsWithoutChangingTheirStatus() = runBlocking {
         authenticate()
         val pending = PendingPaymentEntity(
