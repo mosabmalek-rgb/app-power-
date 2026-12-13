@@ -173,6 +173,9 @@ interface FieldReadingDao {
     @Query("SELECT COUNT(*) FROM pending_readings WHERE status = :status")
     suspend fun readingCountWithStatus(status: String): Int
 
+    @Query("SELECT COUNT(*) FROM pending_readings WHERE status IN ('pending','retryable','syncing')")
+    suspend fun outstandingReadingUploadCount(): Int
+
     @Query("SELECT readingAtUtc FROM pending_readings WHERE localId = :localId LIMIT 1")
     suspend fun getReadingAtUtc(localId: Int): String?
 

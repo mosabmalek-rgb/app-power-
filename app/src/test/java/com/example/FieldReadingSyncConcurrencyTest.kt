@@ -627,6 +627,35 @@ class FieldReadingSyncConcurrencyTest {
         assertEquals(listOf(operationKey), postedKeys.toList())
     }
 
+    @Test fun readingAddedDuringUploadRemainsVisibleInCycleSummary() = runBlocking {
+        authenticate()
+        seedPendingReading()
+        val repo = repository(fakeApi())
+        val upload = async { repo.syncAllData { _, _ -> } }
+        withTimeout(10000) { seenUpload.await() }
+        db.dao().insertPendingReading(PendingReadingEntity(
+            subscriberId = "16", currentReading = 6.0,
+            readingDate = "2026-11-23 12:01", notes = "",
+            latitude = 0.0, longitude = 0.0, photoPath = null,
+            status = "pending", clientReferenceId = "second-reading-operation-key",
+            readingValueText = "6.0", readingCycleKey = "cycle-1"
+        ))
+        heldAck.complete(MobileReadingResponse(100L, "pending_review", null, false))
+        val summary = withTimeout(15000) { upload.await() }.getOrThrow()
+        assertEquals(1, summary.synced)
+        assertEquals(0, summary.retryable)
+        assertEquals(1, summary.remainingUploads)
+        assertEquals("partial", summary.cycleStatus())
+        assertEquals("partial", postedSyncEvents.last { it.eventType == "sync_cycle" }.status)
+        assertEquals("second-reading-operation-key", db.dao().getPendingReadingsWithStatus("pending").single().clientReferenceId)
+        assertEquals(1, calls.get())
+        replyImmediatelyAfterFirst = true
+        val recovered = withTimeout(15000) { repo.syncAllData { _, _ -> } }.getOrThrow()
+        assertEquals(0, recovered.remainingUploads)
+        assertEquals("success", recovered.cycleStatus())
+        assertEquals(listOf(operationKey, "second-reading-operation-key"), postedKeys.toList())
+    }
+
     @Test fun deltaFailureNeverReportsCompleteOrDeletesAcknowledgedReading() = runBlocking {
         authenticate()
         seedPendingReading()
