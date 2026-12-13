@@ -408,6 +408,7 @@ class FieldReadingSyncConcurrencyTest {
         val repo = repository(fakeApi())
         val first = withTimeout(15000) { repo.syncAllData { _, _ -> } }.getOrThrow()
         assertEquals(listOf(1, 1, 1, 2), listOf(first.synced, first.retryable, first.needsReview, first.remainingReview))
+        assertEquals(1, first.remainingUploads)
         assertEquals(setOf(accepted, retry, conflict), postedKeys.toSet())
         assertEquals(3, calls.get())
         val retryRow = dao.getPendingReadingsWithStatus("retryable").single()
@@ -423,6 +424,7 @@ class FieldReadingSyncConcurrencyTest {
         }
         val recovered = withTimeout(15000) { repo.syncAllData { _, _ -> } }.getOrThrow()
         assertEquals(listOf(1, 0, 0, 2), listOf(recovered.synced, recovered.retryable, recovered.needsReview, recovered.remainingReview))
+        assertEquals(0, recovered.remainingUploads)
         assertEquals(4, calls.get())
         assertEquals(retry, postedKeys.last())
         assertEquals(held, dao.getPendingReadingsWithStatus("needs_review").associateBy { it.clientReferenceId })
@@ -656,6 +658,21 @@ class FieldReadingSyncConcurrencyTest {
         assertEquals(1, nextBacklog.remainingReview)
         assertEquals(1, nextBacklog.outstandingPayments)
         assertEquals(listOf("retryable", "syncing"), dao.readingUploadSnapshot().map { it.status })
+        // Requeue transfers exactly one outstanding reading between buckets.
+        // It must not disappear, duplicate or change the immutable operation key.
+        val review = dao.getPendingReadingsWithStatus("needs_review").single()
+        dao.requeueReadingForReview(review.localId)
+        val requeued = dao.syncBacklogCounts()
+        assertEquals(3, requeued.remainingUploads)
+        assertEquals(0, requeued.remainingReview)
+        assertEquals(1, requeued.outstandingPayments)
+        assertEquals(nextBacklog.remainingUploads + nextBacklog.remainingReview,
+            requeued.remainingUploads + requeued.remainingReview)
+        val after = dao.readingUploadSnapshot()
+        assertEquals(listOf("pending", "retryable", "syncing"), after.map { it.status })
+        assertEquals(review.localId, after.first().localId)
+        assertEquals(review.clientReferenceId, after.first().clientReferenceId)
+        assertEquals(5, dao.anyReadingCount())
     }
 
     @Test fun readingAddedDuringUploadRemainsVisibleInCycleSummary() = runBlocking {
