@@ -3,6 +3,12 @@ package com.example.data
 import androidx.room.*
 import kotlinx.coroutines.flow.Flow
 
+data class SyncBacklogCounts(
+    val remainingUploads: Int,
+    val remainingReview: Int,
+    val outstandingPayments: Int
+)
+
 @Dao
 interface FieldReadingDao {
     @Query("SELECT * FROM subscribers ORDER BY name ASC")
@@ -175,6 +181,24 @@ interface FieldReadingDao {
 
     @Query("SELECT COUNT(*) FROM pending_readings WHERE status IN ('pending','retryable','syncing')")
     suspend fun outstandingReadingUploadCount(): Int
+
+    // Capture upload candidates at one database snapshot, preserving status priority.
+    @Query("""
+        SELECT * FROM pending_readings
+        WHERE status IN ('pending','retryable','syncing')
+        ORDER BY CASE status WHEN 'pending' THEN 0 WHEN 'retryable' THEN 1 ELSE 2 END,
+                 createdAt DESC, localId DESC
+    """)
+    suspend fun readingUploadSnapshot(): List<PendingReadingEntity>
+
+    // All three counts are observed at the same SQLite statement snapshot.
+    @Query("""
+        SELECT
+            (SELECT COUNT(*) FROM pending_readings WHERE status IN ('pending','retryable','syncing')) AS remainingUploads,
+            (SELECT COUNT(*) FROM pending_readings WHERE status = 'needs_review') AS remainingReview,
+            (SELECT COUNT(*) FROM pending_payments WHERE status <> 'synced') AS outstandingPayments
+    """)
+    suspend fun syncBacklogCounts(): SyncBacklogCounts
 
     @Query("SELECT readingAtUtc FROM pending_readings WHERE localId = :localId LIMIT 1")
     suspend fun getReadingAtUtc(localId: Int): String?

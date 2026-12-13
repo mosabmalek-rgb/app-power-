@@ -622,18 +622,15 @@ class FieldReadingRepository(
             // A process can die after status becomes "syncing", before the server ack.
             // Always replay with the SAME clientReferenceId: server idempotency resolves
             // both accepted-but-unacknowledged and not-yet-accepted operations.
-            val readings = (
-                dao.getPendingReadingsWithStatus("pending") +
-                dao.getPendingReadingsWithStatus("retryable") +
-                dao.getPendingReadingsWithStatus("syncing")
-            ).distinctBy { it.localId }
+            val readings = dao.readingUploadSnapshot()
             if (readings.isEmpty()) {
                 // Subscription, branch and session are rechecked by refreshSubscribers().
                 // WorkManager must still poll for remote changes when no readings were created.
                 refreshSubscribersWithinUploadLock().getOrThrow()
-                val summary = SyncSummary(0, 0, 0, dao.outstandingPaymentCount(),
-                    remainingReview = dao.readingCountWithStatus("needs_review"),
-                remainingUploads = dao.outstandingReadingUploadCount())
+                val backlog = dao.syncBacklogCounts()
+                val summary = SyncSummary(0, 0, 0, backlog.outstandingPayments,
+                    remainingReview = backlog.remainingReview,
+                    remainingUploads = backlog.remainingUploads)
                 queueSyncEvent(branchId, "sync_cycle", summary.cycleStatus(), summary)
                 // A previous upload may have been acknowledged before its Delta
                 // refresh failed. Compact those rows only after a verified refresh
@@ -724,9 +721,10 @@ class FieldReadingRepository(
             refreshSubscribersWithinUploadLock().getOrThrow()
             // Report the complete local review backlog separately from the
             // new outcomes in this attempt. Sync-event counts remain per attempt.
-            val summary = SyncSummary(synced, retryable, needsReview, dao.outstandingPaymentCount(),
-                remainingReview = dao.readingCountWithStatus("needs_review"),
-                remainingUploads = dao.outstandingReadingUploadCount())
+            val backlog = dao.syncBacklogCounts()
+            val summary = SyncSummary(synced, retryable, needsReview, backlog.outstandingPayments,
+                remainingReview = backlog.remainingReview,
+                remainingUploads = backlog.remainingUploads)
             queueSyncEvent(branchId, "sync_cycle", summary.cycleStatus(), summary)
             // Compact only after verified Delta and persisted sync event. Do not
             // announce 100% if the final local cleanup fails.

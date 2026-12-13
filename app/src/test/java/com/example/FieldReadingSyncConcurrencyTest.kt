@@ -627,6 +627,37 @@ class FieldReadingSyncConcurrencyTest {
         assertEquals(listOf(operationKey), postedKeys.toList())
     }
 
+    @Test fun uploadSnapshotAndBacklogSeparateReviewAndAcknowledgedRows() = runBlocking {
+        val dao = db.dao()
+        val statuses = listOf("syncing", "needs_review", "synced", "retryable", "pending")
+        for ((index, status) in statuses.withIndex()) {
+            dao.insertPendingReading(PendingReadingEntity(
+                subscriberId = (100 + index).toString(), currentReading = 6.0,
+                readingDate = "2026-11-23 12:01", notes = "",
+                latitude = 0.0, longitude = 0.0, photoPath = null,
+                status = status, clientReferenceId = "snapshot-$status",
+                readingValueText = "6.0", readingCycleKey = "cycle-1"
+            ))
+        }
+        dao.insertPendingPayment(PendingPaymentEntity(
+            subscriberId = "15", amount = 12.0, paymentMethod = "CASH",
+            notes = "", status = "pending", clientReferenceId = "snapshot-legacy-payment"
+        ))
+        val candidates = dao.readingUploadSnapshot()
+        assertEquals(listOf("pending", "retryable", "syncing"), candidates.map { it.status })
+        assertEquals(3, candidates.map { it.localId }.distinct().size)
+        val backlog = dao.syncBacklogCounts()
+        assertEquals(3, backlog.remainingUploads)
+        assertEquals(1, backlog.remainingReview)
+        assertEquals(1, backlog.outstandingPayments)
+        dao.updateReadingStatus(candidates.first().localId, "synced")
+        val nextBacklog = dao.syncBacklogCounts()
+        assertEquals(2, nextBacklog.remainingUploads)
+        assertEquals(1, nextBacklog.remainingReview)
+        assertEquals(1, nextBacklog.outstandingPayments)
+        assertEquals(listOf("retryable", "syncing"), dao.readingUploadSnapshot().map { it.status })
+    }
+
     @Test fun readingAddedDuringUploadRemainsVisibleInCycleSummary() = runBlocking {
         authenticate()
         seedPendingReading()
