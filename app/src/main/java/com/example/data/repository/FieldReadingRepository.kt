@@ -388,6 +388,7 @@ class FieldReadingRepository(
             apply()
         }
         refreshCacheVisibility()
+        subscriberCacheTrust.notifySessionChanged()
     }.onFailure { if (it is CancellationException) throw it } }
         }
 
@@ -404,6 +405,7 @@ class FieldReadingRepository(
         cacheVisibility.value = false
         prefs.edit().remove("profile_user_id").remove("profile_tenant_id")
             .remove("active_branch_id").apply()
+        subscriberCacheTrust.notifySessionChanged()
     }
 
     private fun canShowCachedData(visible: Boolean): Boolean =

@@ -847,6 +847,55 @@ class FieldReadingSyncConcurrencyTest {
         assertTrue(repository(fakeApi()).subscribersFlow.first().isEmpty())
     }
 
+    @Test fun logoutFromAnotherRepositoryImmediatelyHidesActiveUiFlowsAndKeepsOutbox() = runBlocking {
+        authenticate()
+        seedPendingReading()
+        db.dao().insertSubscribers(listOf(SubscriberEntity(
+            id = "15", refNumber = "S15", name = "Cached subscriber",
+            phone = "", address = "", branchId = "7", lastReading = 5.0,
+            lastReadingDate = "", balance = 0.0
+        )))
+        db.dao().insertPendingPayment(PendingPaymentEntity(
+            subscriberId = "15", amount = 12.0, paymentMethod = "CASH",
+            notes = "", status = "pending", clientReferenceId = "logout-payment"
+        ))
+        val ui = repository(fakeApi())
+        val other = repository(fakeApi())
+        withTimeout(10000) {
+            assertEquals(1, ui.subscribersFlow.first { it.isNotEmpty() }.size)
+            assertEquals(1, ui.pendingReadingsFlow.first { it.isNotEmpty() }.size)
+            assertEquals(1, ui.pendingPaymentsFlow.first { it.isNotEmpty() }.size)
+            assertNotNull(ui.getSubscriberFlow("15").first { it != null })
+        }
+        val hiddenSubscribers = async(start = CoroutineStart.UNDISPATCHED) {
+            ui.subscribersFlow.first { it.isEmpty() }
+        }
+        val hiddenReadings = async(start = CoroutineStart.UNDISPATCHED) {
+            ui.pendingReadingsFlow.first { it.isEmpty() }
+        }
+        val hiddenPayments = async(start = CoroutineStart.UNDISPATCHED) {
+            ui.pendingPaymentsFlow.first { it.isEmpty() }
+        }
+        val hiddenDetails = async(start = CoroutineStart.UNDISPATCHED) {
+            ui.getSubscriberFlow("15").first { it == null }
+        }
+        withTimeout(15000) { other.logout() }
+        withTimeout(10000) {
+            hiddenSubscribers.await()
+            hiddenReadings.await()
+            hiddenPayments.await()
+            hiddenDetails.await()
+        }
+        assertFalse(store.isLoggedIn())
+        assertFalse(SubscriberCacheTrust(prefs).isQuarantined())
+        assertEquals("Cached subscriber", db.dao().getSubscriberById("15")?.name)
+        assertEquals(operationKey,
+            db.dao().getPendingReadingsWithStatus("pending").single().clientReferenceId)
+        assertEquals("logout-payment",
+            db.dao().getPendingPaymentsWithStatus("pending").single().clientReferenceId)
+        assertEquals(0, calls.get())
+    }
+
     @Test fun legacyOnlyServerCompletesAtomicSnapshotAndPreservesOfflineOutbox() = runBlocking {
         authenticate()
         seedPendingReading()
