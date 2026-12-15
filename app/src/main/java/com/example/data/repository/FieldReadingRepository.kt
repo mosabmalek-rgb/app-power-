@@ -256,11 +256,23 @@ class FieldReadingRepository(
         return com.example.data.CycleDateRange(getReadingCycleType(), start, end, label, label, validatedZone.id, key)
     }
 
-    suspend fun refreshReadingCycleConfiguration(): Result<com.example.data.CycleDateRange> = runCatching {
+    suspend fun refreshReadingCycleConfiguration(): Result<com.example.data.CycleDateRange> =
+        accountScopeMutex.withLock { refreshReadingCycleWithinAccountLock() }
+
+    // The subscriber refresh already holds accountScopeMutex. Never reacquire it.
+    private suspend fun refreshReadingCycleWithinAccountLock(): Result<com.example.data.CycleDateRange> = runCatching {
+        val originalScope = requireNotNull(currentCacheScope()) { "Missing authenticated reading scope" }
+        val originalSession = requireNotNull(currentMobileSessionKey()) { "Missing mobile session" }
         ensureActiveAccessToken()
+        check(currentCacheScope() == originalScope && currentMobileSessionKey() == originalSession) {
+            "Session changed before reading-cycle request"
+        }
         val branchId = activeBranchId()
         if (branchId <= 0L) throw IllegalStateException("لا يوجد فرع ميداني محدد.")
         val response = api.getReadingCycle(branchId)
+        check(currentCacheScope() == originalScope && currentMobileSessionKey() == originalSession) {
+            "Session changed during reading-cycle request"
+        }
         val type = runCatching { ReadingCycleType.valueOf(response.cycle.cycleType.uppercase(Locale.US)) }
             .getOrElse { throw IllegalStateException("نوع دورة القراءة الوارد من المنصة غير معروف.") }
         val bounds = response.currentCycle
@@ -277,17 +289,27 @@ class FieldReadingRepository(
             apply()
         }
         range
-    }
+    }.onFailure { if (it is CancellationException) throw it }
 
-    suspend fun getCycleSyncedReadingCount(fromMillis: Long, toMillisInclusive: Long): Result<Int> = runCatching {
+    suspend fun getCycleSyncedReadingCount(fromMillis: Long, toMillisInclusive: Long): Result<Int> =
+        accountScopeMutex.withLock { runCatching {
+        val originalScope = requireNotNull(currentCacheScope()) { "Missing authenticated reading scope" }
+        val originalSession = requireNotNull(currentMobileSessionKey()) { "Missing mobile session" }
         ensureActiveAccessToken()
+        check(currentCacheScope() == originalScope && currentMobileSessionKey() == originalSession) {
+            "Session changed before reading-count request"
+        }
         val branchId = activeBranchId()
         if (branchId <= 0L) throw IllegalStateException("لا يوجد فرع ميداني محدد.")
         fun iso(millis: Long): String = java.time.Instant.ofEpochMilli(millis).toString()
         // CycleDateRange.endMillis is inclusive; the API window is [from, to).
         val exclusiveEnd = Math.addExact(toMillisInclusive, 1L)
-        api.getCycleSyncStats(branchId, iso(fromMillis), iso(exclusiveEnd)).syncedReadingCount
-    }
+        val count = api.getCycleSyncStats(branchId, iso(fromMillis), iso(exclusiveEnd)).syncedReadingCount
+        check(currentCacheScope() == originalScope && currentMobileSessionKey() == originalSession) {
+            "Session changed during reading-count request"
+        }
+        count
+    }.onFailure { if (it is CancellationException) throw it } }
 
     private suspend fun ensureActiveAccessToken() {
         refreshApiBaseUrl()
@@ -524,7 +546,7 @@ class FieldReadingRepository(
             .putLong("profile_tenant_id", profile.tenantId)
             .putLong("active_branch_id", branchId).apply()
         refreshCacheVisibility()
-        val currentCycle = refreshReadingCycleConfiguration().getOrThrow()
+        val currentCycle = refreshReadingCycleWithinAccountLock().getOrThrow()
         val assertScopedSession = {
             check(sessionStore.isLoggedIn() &&
                 currentCacheScope() == scope &&
