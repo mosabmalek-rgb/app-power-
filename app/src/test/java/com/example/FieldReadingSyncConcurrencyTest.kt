@@ -950,6 +950,27 @@ class FieldReadingSyncConcurrencyTest {
         assertEquals(0, calls.get())
     }
 
+    @Test fun savedCycleRequiresAuthenticatedScopeAndCanonicalServerType() = runBlocking {
+        authenticate()
+        val repo = repository(fakeApi())
+        // An older application could leave a cycle without an identity binding.
+        prefs.edit().putString("server_cycle_key", "legacy")
+            .putLong("server_cycle_start", 100L).putLong("server_cycle_end", 200L)
+            .putString("server_cycle_timezone", "Asia/Gaza").commit()
+        assertNull(repo.getSavedCycleRange())
+        assertTrue(repo.refreshReadingCycleConfiguration().isSuccess)
+        assertEquals("1:2:7", prefs.getString("server_cycle_scope", null))
+        val cycle = requireNotNull(repo.getSavedCycleRange())
+        repo.setReadingCycleType(com.example.data.ReadingCycleType.DAILY)
+        assertEquals(cycle, repo.getSavedCycleRange())
+        prefs.edit().putLong("active_branch_id", 8L).commit()
+        assertNull(repo.getSavedCycleRange())
+        prefs.edit().putLong("active_branch_id", 7L).commit()
+        assertEquals(cycle, repo.getSavedCycleRange())
+        assertTrue(MobileSessionStore(context).markSessionRevoked("fake-refresh"))
+        assertNull(repo.getSavedCycleRange())
+    }
+
     @Test fun revokedSessionCannotPersistDelayedReadingCycleResponse() = runBlocking {
         authenticate()
         seedPendingReading()
