@@ -4,6 +4,7 @@ import android.content.Context
 import androidx.security.crypto.EncryptedSharedPreferences
 import androidx.security.crypto.MasterKey
 import com.example.BuildConfig
+import com.example.data.SubscriberCacheTrust
 import com.squareup.moshi.Moshi
 import com.squareup.moshi.kotlin.reflect.KotlinJsonAdapterFactory
 import okhttp3.Authenticator
@@ -27,6 +28,9 @@ import java.security.MessageDigest
 private val mobileSessionRefreshLock = Any()
 
 class MobileSessionStore(context: Context) {
+    private val cacheTrust = SubscriberCacheTrust(
+        context.getSharedPreferences("field_reading_prefs", Context.MODE_PRIVATE)
+    )
     private val prefs: android.content.SharedPreferences = try {
         val masterKey = MasterKey.Builder(context).setKeyScheme(MasterKey.KeyScheme.AES256_GCM).build()
         EncryptedSharedPreferences.create(
@@ -144,7 +148,13 @@ class MobileSessionStore(context: Context) {
             .remove("refresh_token")
             .putLong("access_expires_at", 0L)
             .apply()
-        if (wasLoggedIn) revokedEvents.tryEmit(Unit)
+        if (wasLoggedIn) {
+            // An HTTP authenticator may revoke a session without going through
+            // the repository's logout path. Re-evaluate active cache collectors
+            // immediately, while retaining the original offline queue.
+            cacheTrust.notifySessionChanged()
+            revokedEvents.tryEmit(Unit)
+        }
         true
     }
 

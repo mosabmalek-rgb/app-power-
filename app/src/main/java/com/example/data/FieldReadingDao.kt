@@ -3,6 +3,12 @@ package com.example.data
 import androidx.room.*
 import kotlinx.coroutines.flow.Flow
 
+data class SyncBacklogCounts(
+    val remainingUploads: Int,
+    val remainingReview: Int,
+    val outstandingPayments: Int
+)
+
 @Dao
 interface FieldReadingDao {
     @Query("SELECT * FROM subscribers ORDER BY name ASC")
@@ -170,6 +176,44 @@ interface FieldReadingDao {
     @Query("SELECT * FROM pending_readings WHERE status = :status ORDER BY createdAt DESC")
     suspend fun getPendingReadingsWithStatus(status: String): List<PendingReadingEntity>
 
+    @Query("SELECT COUNT(*) FROM pending_readings WHERE status = :status")
+    suspend fun readingCountWithStatus(status: String): Int
+
+    @Query("SELECT COUNT(*) FROM pending_readings WHERE status IN ('pending','retryable','syncing')")
+    suspend fun outstandingReadingUploadCount(): Int
+
+    // Capture upload candidates at one database snapshot, preserving status priority.
+    @Query("""
+        SELECT * FROM pending_readings
+        WHERE status IN ('pending','retryable','syncing')
+        ORDER BY CASE status WHEN 'pending' THEN 0 WHEN 'retryable' THEN 1 ELSE 2 END,
+                 createdAt DESC, localId DESC
+    """)
+    suspend fun readingUploadSnapshot(): List<PendingReadingEntity>
+
+    // All three counts are observed at the same SQLite statement snapshot.
+    @Query("""
+        SELECT
+            (SELECT COUNT(*) FROM pending_readings WHERE status IN ('pending','retryable','syncing')) AS remainingUploads,
+            (SELECT COUNT(*) FROM pending_readings WHERE status = 'needs_review') AS remainingReview,
+            (SELECT COUNT(*) FROM pending_payments WHERE status <> 'synced') AS outstandingPayments
+    """)
+    suspend fun syncBacklogCounts(): SyncBacklogCounts
+
+    @Query("SELECT readingAtUtc FROM pending_readings WHERE localId = :localId LIMIT 1")
+    suspend fun getReadingAtUtc(localId: Int): String?
+
+    @Query("UPDATE pending_readings SET readingAtUtc = :utc WHERE localId = :localId AND readingAtUtc IS NULL")
+    suspend fun pinReadingAtUtcIfMissing(localId: Int, utc: String): Int
+
+    @Transaction
+    suspend fun getOrPinReadingAtUtc(localId: Int, legacyUtc: String): String {
+        val pinned = getReadingAtUtc(localId)
+        if (pinned != null) return pinned
+        pinReadingAtUtcIfMissing(localId, legacyUtc)
+        return requireNotNull(getReadingAtUtc(localId))
+    }
+
     @Query("SELECT * FROM pending_readings WHERE subscriberId = :subscriberId")
     suspend fun getReadingsForSubscriber(subscriberId: String): List<PendingReadingEntity>
 
@@ -232,6 +276,9 @@ interface FieldReadingDao {
 
     @Query("SELECT * FROM pending_payments WHERE status = :status ORDER BY createdAt DESC")
     suspend fun getPendingPaymentsWithStatus(status: String): List<PendingPaymentEntity>
+
+    @Query("SELECT * FROM pending_payments WHERE clientReferenceId = :reference")
+    suspend fun paymentsForReference(reference: String): List<PendingPaymentEntity>
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertPendingPayment(payment: PendingPaymentEntity): Long

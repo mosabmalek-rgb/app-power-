@@ -420,28 +420,6 @@ class FieldReadingViewModel(application: Application) : AndroidViewModel(applica
         }
     }
 
-    fun savePayment(
-        subscriberId: String,
-        amount: Double,
-        paymentMethod: String,
-        notes: String,
-        onResult: (Boolean, String) -> Unit
-    ) {
-        viewModelScope.launch {
-            val success = repository.savePayment(
-                subscriberId = subscriberId,
-                amount = amount,
-                paymentMethod = paymentMethod,
-                notes = notes
-            )
-            if (success) {
-                onResult(true, "تم حفظ الدفعة المالية محلياً بنجاح")
-            } else {
-                onResult(false, "الرجاء إدخال قيمة دفعة صالحة أكبر من الصفر")
-            }
-        }
-    }
-
     fun refreshSubscribers() {
         viewModelScope.launch {
             _isSyncing.value = true

@@ -1,5 +1,6 @@
 package com.example.data
 
+import java.text.ParsePosition
 import java.text.SimpleDateFormat
 import java.util.*
 
@@ -49,26 +50,64 @@ object ReadingCycleCalculator {
         } else resolved
     }
 
-    private fun parseServerInstant(value: String): Long? {
-        val normalized = Regex("""\.(\d+)(?=(Z|[+-]\d{2}:\d{2})$)""").replace(value.trim()) { match ->
+    private fun parseServerInstant(value: String, roundStartUp: Boolean): Long? {
+        val text = value
+        // The server sends an explicit UTC offset; reject partial dates,
+        // trailing input and missing offsets before attempting to parse.
+        if (!Regex("""\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2})""").matches(text)) return null
+        val normalized = Regex("""\.(\d+)(?=(Z|[+-]\d{2}:\d{2})$)""").replace(text) { match ->
             "." + match.groupValues[1].padEnd(3, '0').take(3)
         }
-        val patterns = listOf(
-            "yyyy-MM-dd'T'HH:mm:ss.SSSXXX",
-            "yyyy-MM-dd'T'HH:mm:ssXXX",
-            "yyyy-MM-dd'T'HH:mm:ss.SSS'Z'",
-            "yyyy-MM-dd'T'HH:mm:ss'Z'"
-        )
-        for (pattern in patterns) {
-            val parsed = runCatching {
-                SimpleDateFormat(pattern, Locale.US).apply {
-                    isLenient = false
-                    timeZone = TimeZone.getTimeZone("UTC")
-                }.parse(normalized)
-            }.getOrNull()
-            if (parsed != null) return parsed.time
+        val pattern = if (normalized.contains('.')) "yyyy-MM-dd'T'HH:mm:ss.SSSXXX" else "yyyy-MM-dd'T'HH:mm:ssXXX"
+        val formatter = SimpleDateFormat(pattern, Locale.US).apply {
+            isLenient = false
+            timeZone = TimeZone.getTimeZone("UTC")
         }
-        return null
+        val position = ParsePosition(0)
+        val parsed = formatter.parse(normalized, position) ?: return null
+        if (position.index != normalized.length) return null
+        // The stored cycle has millisecond precision. Round the inclusive
+        // lower bound inward (ceil) and the upper bound inward (floor).
+        // Truncating both would admit an instant before a fractional start.
+        val fraction = text.substringAfter('.', "").takeWhile { it in '0'..'9' }
+        val hasSubMillisecondRemainder = fraction.drop(3).any { it != '0' }
+        return if (roundStartUp && hasSubMillisecondRemainder) parsed.time + 1L else parsed.time
+    }
+
+    // Do not silently substitute the device or Gaza zone for malformed
+    // authoritative configuration. Legacy display parsing remains separate.
+    fun canonicalTimeZone(value: String): TimeZone? {
+        if (value != value.trim() || value.isBlank()) return null
+        if (value !in TimeZone.getAvailableIDs() && value != "UTC" && value != "GMT") return null
+        return TimeZone.getTimeZone(value)
+    }
+
+    fun formatReadingMinute(capturedAt: Long, timeZoneId: String): String {
+        val zone = requireNotNull(canonicalTimeZone(timeZoneId)) { "Unknown cycle time zone" }
+        return SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.US).apply {
+            timeZone = zone
+        }.format(Date(capturedAt))
+    }
+
+    // Keep the existing minute precision, but never persist an upload instant
+    // outside the authoritative cycle (including a sub-minute cycle boundary).
+    fun captureReadingInstant(cycle: CycleDateRange, capturedAt: Long): Long? {
+        if (capturedAt < 0L || capturedAt !in cycle.startMillis..cycle.endMillis) return null
+        val uploadAt = capturedAt - capturedAt % 60_000L
+        return uploadAt.takeIf { it in cycle.startMillis..cycle.endMillis }
+    }
+
+    // Legacy outbox timestamps are minute-local strings without a cycle key.
+    // Search conservatively from the starting minute, through the entire
+    // inclusive ending minute. Formatting endMillis + 1 truncates a partial
+    // final minute and can miss a saved reading in that minute.
+    fun legacyDuplicateSearchBounds(cycle: CycleDateRange): Pair<String, String> {
+        require(cycle.startMillis >= 0L && cycle.endMillis >= cycle.startMillis)
+        val formatter = SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.US).apply {
+            timeZone = TimeZone.getTimeZone(cycle.timeZoneId)
+        }
+        val endExclusive = Math.addExact(cycle.endMillis - cycle.endMillis % 60_000L, 60_000L)
+        return formatter.format(Date(cycle.startMillis)) to formatter.format(Date(endExclusive))
     }
 
     fun fromServerBounds(
@@ -79,9 +118,10 @@ object ReadingCycleCalculator {
         label: String,
         timeZoneId: String
     ): CycleDateRange? {
-        val start = parseServerInstant(startAt) ?: return null
-        val end = parseServerInstant(endAt) ?: return null
-        if (cycleKey.isBlank() || start >= end) return null
+        val start = parseServerInstant(startAt, roundStartUp = true) ?: return null
+        val end = parseServerInstant(endAt, roundStartUp = false) ?: return null
+        if (cycleKey.isBlank() || cycleKey != cycleKey.trim() || start < 0L || start >= end) return null
+        val zone = canonicalTimeZone(timeZoneId) ?: return null
         val display = label.ifBlank { cycleKey }
         return CycleDateRange(
             cycleType = type,
@@ -89,7 +129,7 @@ object ReadingCycleCalculator {
             endMillis = end,
             labelAr = display,
             shortRangeText = display,
-            timeZoneId = safeTimeZone(timeZoneId).id,
+            timeZoneId = zone.id,
             cycleKey = cycleKey
         )
     }
@@ -265,25 +305,23 @@ object ReadingCycleCalculator {
     fun parseDateToTimestamp(dateStr: String?, timeZoneId: String = "Asia/Gaza"): Long? {
         if (dateStr.isNullOrBlank()) return null
         val value = dateStr.trim()
-        if (value.contains('T')) return parseServerInstant(value)
+        if (value.contains('T')) return parseServerInstant(value, roundStartUp = false)
         val zone = safeTimeZone(timeZoneId)
-        val patterns = if (value.length >= 19) {
-            listOf("yyyy-MM-dd HH:mm:ss", "yyyy-MM-dd HH:mm", "yyyy-MM-dd")
-        } else if (value.length >= 16) {
-            listOf("yyyy-MM-dd HH:mm", "yyyy-MM-dd")
-        } else {
-            listOf("yyyy-MM-dd", "yyyy-MM-dd HH:mm")
+        // Legacy dates have three supported shapes. A malformed time must
+        // never fall back to a shorter date prefix and classify a reading.
+        val pattern = when {
+            Regex("""\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}""").matches(value) -> "yyyy-MM-dd HH:mm:ss"
+            Regex("""\d{4}-\d{2}-\d{2} \d{2}:\d{2}""").matches(value) -> "yyyy-MM-dd HH:mm"
+            Regex("""\d{4}-\d{2}-\d{2}""").matches(value) -> "yyyy-MM-dd"
+            else -> return null
         }
-        for (pattern in patterns) {
-            val parsed = runCatching {
-                SimpleDateFormat(pattern, Locale.US).apply {
-                    isLenient = false
-                    timeZone = zone
-                }.parse(value)
-            }.getOrNull()
-            if (parsed != null) return parsed.time
+        val formatter = SimpleDateFormat(pattern, Locale.US).apply {
+            isLenient = false
+            timeZone = zone
         }
-        return null
+        val position = ParsePosition(0)
+        val parsed = formatter.parse(value, position) ?: return null
+        return parsed.time.takeIf { position.index == value.length }
     }
 
     fun isDateInCycle(dateStr: String?, cycleRange: CycleDateRange): Boolean {

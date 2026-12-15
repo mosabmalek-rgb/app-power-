@@ -22,6 +22,10 @@ internal class SubscriberCacheTrust(private val preferences: SharedPreferences) 
 
     fun isQuarantined(): Boolean = preferences.getBoolean(QUARANTINE_KEY, false)
 
+    // Session identity changes are not permission quarantine. Notify existing
+    // observers in every repository without releasing a durable denial.
+    fun notifySessionChanged() { revisions.update { it + 1L } }
+
     fun quarantine() {
         check(preferences.edit().putBoolean(QUARANTINE_KEY, true).commit()) {
             "Unable to persist subscriber cache quarantine"

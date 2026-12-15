@@ -35,6 +35,7 @@ import retrofit2.HttpException
 import org.json.JSONObject
 import java.io.File
 import java.io.IOException
+import java.text.ParsePosition
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -43,9 +44,23 @@ import java.util.TimeZone
 data class SyncSummary(
     val synced: Int,
     val retryable: Int,
-    val needsReview: Int
+    val needsReview: Int,
+    val outstandingPayments: Int = 0,
+    val remainingReview: Int = needsReview,
+    val remainingUploads: Int = retryable
 ) {
-    fun message(): String = "تمت مزامنة $synced قراءة. بقيت $retryable قراءة ستُعاد محاولتها تلقائياً، و$needsReview قراءة تحتاج مراجعة الفني."
+    // The cycle status describes the outstanding review backlog; event counts
+    // continue to describe new outcomes of this attempt for audit accuracy.
+    fun cycleStatus(): String = when {
+        needsReview > 0 || remainingReview > 0 -> "needs_review"
+        retryable > 0 || remainingUploads > 0 -> "partial"
+        else -> "success"
+    }
+
+    fun message(): String {
+        val readings = "تمت مزامنة $synced قراءة. بقيت $remainingUploads قراءة ستُزامن تلقائياً، و$remainingReview قراءة تحتاج مراجعة الفني."
+        return if (outstandingPayments > 0) "$readings توجد $outstandingPayments دفعة قديمة محفوظة محلياً للمراجعة الإدارية فقط." else readings
+    }
 }
 
 class FieldReadingRepository(
@@ -231,20 +246,42 @@ class FieldReadingRepository(
     }
 
     fun getSavedCycleRange(): com.example.data.CycleDateRange? {
-        val key = prefs.getString("server_cycle_key", null) ?: return null
-        val start = prefs.getLong("server_cycle_start", -1L)
-        val end = prefs.getLong("server_cycle_end", -1L)
-        val label = prefs.getString("server_cycle_label", key) ?: key
-        val zone = prefs.getString("server_cycle_timezone", "Asia/Gaza") ?: "Asia/Gaza"
-        if (start < 0L || end <= start) return null
-        return com.example.data.CycleDateRange(getReadingCycleType(), start, end, label, label, zone, key)
+        val scope = currentCacheScope() ?: return null
+        if (subscriberCacheTrust.isQuarantined()) return null
+        // Read a single preference snapshot. Older unbound cycle ranges are
+        // not proof of the current account/branch and must be refreshed.
+        val snapshot = prefs.all
+        if (snapshot["server_cycle_scope"] != scope) return null
+        val key = snapshot["server_cycle_key"] as? String ?: return null
+        val start = snapshot["server_cycle_start"] as? Long ?: return null
+        val end = snapshot["server_cycle_end"] as? Long ?: return null
+        val label = snapshot["server_cycle_label"] as? String ?: key
+        val zone = snapshot["server_cycle_timezone"] as? String ?: return null
+        val typeName = snapshot["server_cycle_type"] as? String ?: return null
+        val type = runCatching { ReadingCycleType.valueOf(typeName) }.getOrNull() ?: return null
+        if (key.isBlank() || key != key.trim() || start < 0L || end <= start) return null
+        val validatedZone = com.example.data.ReadingCycleCalculator.canonicalTimeZone(zone) ?: return null
+        if (currentCacheScope() != scope || subscriberCacheTrust.isQuarantined()) return null
+        return com.example.data.CycleDateRange(type, start, end, label, label, validatedZone.id, key)
     }
 
-    suspend fun refreshReadingCycleConfiguration(): Result<com.example.data.CycleDateRange> = runCatching {
+    suspend fun refreshReadingCycleConfiguration(): Result<com.example.data.CycleDateRange> =
+        accountScopeMutex.withLock { refreshReadingCycleWithinAccountLock() }
+
+    // The subscriber refresh already holds accountScopeMutex. Never reacquire it.
+    private suspend fun refreshReadingCycleWithinAccountLock(): Result<com.example.data.CycleDateRange> = runCatching {
+        val originalScope = requireNotNull(currentCacheScope()) { "Missing authenticated reading scope" }
+        val originalSession = requireNotNull(currentMobileSessionKey()) { "Missing mobile session" }
         ensureActiveAccessToken()
+        check(currentCacheScope() == originalScope && currentMobileSessionKey() == originalSession) {
+            "Session changed before reading-cycle request"
+        }
         val branchId = activeBranchId()
         if (branchId <= 0L) throw IllegalStateException("لا يوجد فرع ميداني محدد.")
         val response = api.getReadingCycle(branchId)
+        check(currentCacheScope() == originalScope && currentMobileSessionKey() == originalSession) {
+            "Session changed during reading-cycle request"
+        }
         val type = runCatching { ReadingCycleType.valueOf(response.cycle.cycleType.uppercase(Locale.US)) }
             .getOrElse { throw IllegalStateException("نوع دورة القراءة الوارد من المنصة غير معروف.") }
         val bounds = response.currentCycle
@@ -253,6 +290,8 @@ class FieldReadingRepository(
         prefs.edit().apply {
             putString("reading_cycle_type", type.name)
             putInt("reading_cycle_weekly_day", response.cycle.weeklyStartDay)
+            putString("server_cycle_scope", originalScope)
+            putString("server_cycle_type", type.name)
             putString("server_cycle_key", bounds.key)
             putLong("server_cycle_start", range.startMillis)
             putLong("server_cycle_end", range.endMillis)
@@ -261,17 +300,27 @@ class FieldReadingRepository(
             apply()
         }
         range
-    }
+    }.onFailure { if (it is CancellationException) throw it }
 
-    suspend fun getCycleSyncedReadingCount(fromMillis: Long, toMillisInclusive: Long): Result<Int> = runCatching {
+    suspend fun getCycleSyncedReadingCount(fromMillis: Long, toMillisInclusive: Long): Result<Int> =
+        accountScopeMutex.withLock { runCatching {
+        val originalScope = requireNotNull(currentCacheScope()) { "Missing authenticated reading scope" }
+        val originalSession = requireNotNull(currentMobileSessionKey()) { "Missing mobile session" }
         ensureActiveAccessToken()
+        check(currentCacheScope() == originalScope && currentMobileSessionKey() == originalSession) {
+            "Session changed before reading-count request"
+        }
         val branchId = activeBranchId()
         if (branchId <= 0L) throw IllegalStateException("لا يوجد فرع ميداني محدد.")
         fun iso(millis: Long): String = java.time.Instant.ofEpochMilli(millis).toString()
         // CycleDateRange.endMillis is inclusive; the API window is [from, to).
         val exclusiveEnd = Math.addExact(toMillisInclusive, 1L)
-        api.getCycleSyncStats(branchId, iso(fromMillis), iso(exclusiveEnd)).syncedReadingCount
-    }
+        val count = api.getCycleSyncStats(branchId, iso(fromMillis), iso(exclusiveEnd)).syncedReadingCount
+        check(currentCacheScope() == originalScope && currentMobileSessionKey() == originalSession) {
+            "Session changed during reading-count request"
+        }
+        count
+    }.onFailure { if (it is CancellationException) throw it } }
 
     private suspend fun ensureActiveAccessToken() {
         refreshApiBaseUrl()
@@ -372,6 +421,7 @@ class FieldReadingRepository(
             apply()
         }
         refreshCacheVisibility()
+        subscriberCacheTrust.notifySessionChanged()
     }.onFailure { if (it is CancellationException) throw it } }
         }
 
@@ -388,6 +438,7 @@ class FieldReadingRepository(
         cacheVisibility.value = false
         prefs.edit().remove("profile_user_id").remove("profile_tenant_id")
             .remove("active_branch_id").apply()
+        subscriberCacheTrust.notifySessionChanged()
     }
 
     private fun canShowCachedData(visible: Boolean): Boolean =
@@ -424,32 +475,43 @@ class FieldReadingRepository(
             requireVerifiedCacheScope()
         }.exceptionOrNull()?.let { return@withLock Result.failure(it) }
         val subscriber = dao.getSubscriberById(subscriberId) ?: return@withLock Result.failure(Exception("لم يتم العثور على بيانات هذا المشترك على الجهاز."))
+        if (subscriber.branchId != activeBranchId().toString()) return@withLock Result.failure(Exception("بيانات المشترك لا تتبع الفرع الحالي. حدّث القائمة قبل تسجيل القراءة."))
+        val savedCycle = getSavedCycleRange()
+        // Configuration can advance before Delta publishes the matching snapshot.
+        // Do not use a stale UI range or a subscriber from an older cycle.
+        if (cycleRange.cycleKey.isNullOrBlank() || savedCycle == null ||
+            savedCycle.cycleKey != cycleRange.cycleKey ||
+            savedCycle.startMillis != cycleRange.startMillis ||
+            savedCycle.endMillis != cycleRange.endMillis ||
+            savedCycle.timeZoneId != cycleRange.timeZoneId ||
+            savedCycle.cycleType != cycleRange.cycleType ||
+            subscriber.currentCycleKey != cycleRange.cycleKey) {
+            return@withLock Result.failure(Exception("بيانات دورة القراءة غير متطابقة مع قائمة المشتركين. حدّث القائمة قبل تسجيل القراءة."))
+        }
         val normalizedReadingText = ReadingValuePrecision.normalizeForSync(currentReading, readingValueText)
             ?: return@withLock Result.failure(Exception("القراءة يجب أن تكون رقماً صحيحاً أو تحتوي على منزلة أو منزلتين عشريتين كحد أقصى."))
         if (!isReadingReset && currentReading < subscriber.lastReading) return@withLock Result.failure(Exception("القراءة الحالية يجب أن تكون أكبر من أو تساوي القراءة السابقة."))
-        if (subscriber.hasReadingInCurrentCycle && subscriber.currentCycleKey == cycleRange.cycleKey) {
+        // Use the same known-reading classification as the subscriber list.
+        // A legacy latest-reading date within this cycle must not be ignored
+        // when the explicit summary flag is absent or temporarily inconsistent.
+        if (com.example.data.ReadingCycleCalculator.isSubscriberReadInCycle(subscriber, emptyList(), cycleRange)) {
             return@withLock Result.failure(Exception("تم تسجيل قراءة لهذا المشترك في دورة القراءة الحالية. حدّث القائمة ولا تسجل قراءة أخرى."))
         }
-        if (System.currentTimeMillis() !in cycleRange.startMillis..cycleRange.endMillis) {
-            return@withLock Result.failure(Exception("انتهت صلاحية نسخة دورة القراءة المحفوظة. اتصل بالإنترنت لتحديث الدورة قبل تسجيل القراءة."))
-        }
+        val capturedAt = System.currentTimeMillis()
+        val uploadAt = com.example.data.ReadingCycleCalculator.captureReadingInstant(cycleRange, capturedAt)
+            ?: return@withLock Result.failure(Exception("انتهت صلاحية نسخة دورة القراءة المحفوظة أو لم تتطابق مع وقت القراءة. اتصل بالإنترنت لتحديث الدورة."))
         val cycleKey = cycleRange.cycleKey ?: return@withLock Result.failure(Exception("تعذر التحقق من هوية دورة القراءة الحالية. اتصل بالإنترنت وحدّث بيانات الدورة قبل تسجيل القراءة."))
-        val zone = TimeZone.getTimeZone(cycleRange.timeZoneId)
-        val startText = SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.US).apply { timeZone = zone }.format(Date(cycleRange.startMillis))
-        val endExclusiveText = SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.US).apply { timeZone = zone }.format(Date(cycleRange.endMillis + 1L))
-        val reading = PendingReadingEntity(subscriberId = subscriberId, currentReading = currentReading, readingDate = currentDateTime(), notes = notes, latitude = latitude, longitude = longitude, photoPath = photoPath, status = "pending", isReadingReset = isReadingReset, fieldVerified = fieldVerified, readingValueText = normalizedReadingText, readingCycleKey = cycleKey)
+        val (startText, endExclusiveText) =
+            com.example.data.ReadingCycleCalculator.legacyDuplicateSearchBounds(cycleRange)
+        val reading = PendingReadingEntity(subscriberId = subscriberId, currentReading = currentReading,
+            readingDate = com.example.data.ReadingCycleCalculator.formatReadingMinute(capturedAt, savedCycle.timeZoneId), readingAtUtc = epochToUtc(uploadAt),
+            createdAt = capturedAt, notes = notes, latitude = latitude, longitude = longitude,
+            photoPath = photoPath, status = "pending", isReadingReset = isReadingReset,
+            fieldVerified = fieldVerified, readingValueText = normalizedReadingText, readingCycleKey = cycleKey)
         if (!dao.insertPendingReadingIfNoReadingInCycle(reading, cycleKey, startText, endExclusiveText)) {
             return@withLock Result.failure(Exception("توجد قراءة محفوظة لهذا المشترك في دورة القراءة الحالية، محلية أو على الخادم."))
         }
         return@withLock Result.success(Unit)
-    }
-
-    // Payment intent must not be persisted under an identity that changed in flight.
-    suspend fun savePayment(subscriberId: String, amount: Double, paymentMethod: String, notes: String): Boolean = accountScopeMutex.withLock {
-        if (runCatching { requireVerifiedCacheScope() }.isFailure) return@withLock false
-        if (amount <= 0) return@withLock false
-        dao.insertPendingPayment(PendingPaymentEntity(subscriberId = subscriberId, amount = amount, paymentMethod = paymentMethod, notes = notes, status = "pending"))
-        true
     }
 
     // Public/manual refresh shares the upload gate with WorkManager. Otherwise a
@@ -495,7 +557,7 @@ class FieldReadingRepository(
             .putLong("profile_tenant_id", profile.tenantId)
             .putLong("active_branch_id", branchId).apply()
         refreshCacheVisibility()
-        val currentCycle = refreshReadingCycleConfiguration().getOrThrow()
+        val currentCycle = refreshReadingCycleWithinAccountLock().getOrThrow()
         val assertScopedSession = {
             check(sessionStore.isLoggedIn() &&
                 currentCacheScope() == scope &&
@@ -589,21 +651,26 @@ class FieldReadingRepository(
             }
             val branchId = activeBranchId()
             if (branchId <= 0) throw IllegalStateException("حدّث قائمة المشتركين أولاً لتحديد الفرع المسموح.")
-            flushPendingSyncEvents()
+            // Diagnostic delivery is independently replayable. A transient
+            // failure must not block the field reader's primary reading upload.
+            flushPendingSyncEventsBestEffort()
             // A process can die after status becomes "syncing", before the server ack.
             // Always replay with the SAME clientReferenceId: server idempotency resolves
             // both accepted-but-unacknowledged and not-yet-accepted operations.
-            val readings = (
-                dao.getPendingReadingsWithStatus("pending") +
-                dao.getPendingReadingsWithStatus("retryable") +
-                dao.getPendingReadingsWithStatus("syncing")
-            ).distinctBy { it.localId }
+            val readings = dao.readingUploadSnapshot()
             if (readings.isEmpty()) {
                 // Subscription, branch and session are rechecked by refreshSubscribers().
                 // WorkManager must still poll for remote changes when no readings were created.
                 refreshSubscribersWithinUploadLock().getOrThrow()
-                val summary = SyncSummary(0, 0, 0)
-                queueSyncEvent(branchId, "sync_cycle", "success", summary)
+                val backlog = dao.syncBacklogCounts()
+                val summary = SyncSummary(0, 0, 0, backlog.outstandingPayments,
+                    remainingReview = backlog.remainingReview,
+                    remainingUploads = backlog.remainingUploads)
+                queueSyncEvent(branchId, "sync_cycle", summary.cycleStatus(), summary)
+                // A previous upload may have been acknowledged before its Delta
+                // refresh failed. Compact those rows only after a verified refresh
+                // and persisted sync event, without posting them again.
+                dao.clearSyncedReadings()
                 return@runCatching summary
             }
             var synced = 0
@@ -617,16 +684,28 @@ class FieldReadingRepository(
                         currentMobileSessionKey() == originalSession) {
                         "Authenticated scope changed before reading upload"
                     }
+                    if (reading.readingAtUtc == null &&
+                        (reading.retryCount > 0 || reading.lastAttemptAt != null || reading.status != "pending")) {
+                        // A pre-v10 attempt might already have reached the server. Its
+                        // original device timezone was not stored, so a retry could
+                        // silently change the immutable request timestamp.
+                        throw PermanentSyncException("تحتاج هذه القراءة القديمة إلى مطابقة مع الخادم قبل إعادة إرسالها.")
+                    }
+                    // Pin before recording the attempt: a process stop between the
+                    // two writes must not turn an untouched legacy row into an
+                    // ambiguous, unpinned in-flight operation.
+                    val readingAtUtc = dao.getOrPinReadingAtUtc(reading.localId,
+                        reading.readingAtUtc ?: localDateToUtc(reading.readingDate))
                     dao.updateReadingSyncState(reading.localId, "syncing", reading.retryCount, null, System.currentTimeMillis())
                     val image = reading.photoPath?.let { loadImagePayload(it) ?: throw PermanentSyncException("تعذر العثور على صورة القراءة أو تجاوزت 5 ميغابايت.") }
                     val response = api.createReading(MobileReadingRequest(reading.clientReferenceId, branchId, reading.subscriberId.toLong(), ReadingValuePrecision.normalizeForSync(reading.currentReading, reading.readingValueText)
-                        ?: throw PermanentSyncException("القراءة يجب أن تكون رقماً صحيحاً أو تحتوي على منزلة أو منزلتين عشريتين كحد أقصى."), localDateToUtc(reading.readingDate), if (image == null) "manual" else "photo", reading.isReadingReset, reading.fieldVerified, reading.latitude.takeIf { it != 0.0 }, reading.longitude.takeIf { it != 0.0 }, image?.first, image?.second, reading.notes.ifBlank { null }))
+                        ?: throw PermanentSyncException("القراءة يجب أن تكون رقماً صحيحاً أو تحتوي على منزلة أو منزلتين عشريتين كحد أقصى."), readingAtUtc, if (image == null) "manual" else "photo", reading.isReadingReset, reading.fieldVerified, reading.latitude.takeIf { it != 0.0 }, reading.longitude.takeIf { it != 0.0 }, image?.first, image?.second, reading.notes.ifBlank { null }))
                     requireVerifiedCacheScope()
                     check(currentCacheScope() == originalScope &&
                         currentMobileSessionKey() == originalSession) {
                         "Authenticated scope changed during reading upload"
                     }
-                    if (response.id > 0) { dao.updateReadingSyncState(reading.localId, "synced", reading.retryCount, null, System.currentTimeMillis()); synced++ }
+                    if (OfflineSyncPolicy.isConfirmedReading(response.id, response.status)) { dao.updateReadingSyncState(reading.localId, "synced", reading.retryCount, null, System.currentTimeMillis()); synced++ }
                     else {
                         val message = "رفض الخادم تأكيد القراءة؛ ستُعاد المحاولة تلقائياً."
                         dao.updateReadingSyncState(reading.localId, "retryable", reading.retryCount + 1, message, System.currentTimeMillis())
@@ -675,12 +754,17 @@ class FieldReadingRepository(
             // explicit retryable failure; do not falsely claim complete synchronization.
             // All posted readings remain idempotent by clientOperationId.
             refreshSubscribersWithinUploadLock().getOrThrow()
-            val summary = SyncSummary(synced, retryable, needsReview)
-            queueSyncEvent(branchId, "sync_cycle", when { needsReview > 0 -> "needs_review"; retryable > 0 -> "partial"; else -> "success" }, summary)
+            // Report the complete local review backlog separately from the
+            // new outcomes in this attempt. Sync-event counts remain per attempt.
+            val backlog = dao.syncBacklogCounts()
+            val summary = SyncSummary(synced, retryable, needsReview, backlog.outstandingPayments,
+                remainingReview = backlog.remainingReview,
+                remainingUploads = backlog.remainingUploads)
+            queueSyncEvent(branchId, "sync_cycle", summary.cycleStatus(), summary)
             // Compact only after verified Delta and persisted sync event. Do not
             // announce 100% if the final local cleanup fails.
-            if (synced > 0) dao.clearSyncedReadings()
-            onProgress(100, "اكتملت دورة المزامنة: $synced قراءة ناجحة، $retryable لإعادة المحاولة، $needsReview للمراجعة.")
+            dao.clearSyncedReadings()
+            onProgress(100, summary.message())
             summary
         }
         outcome.exceptionOrNull()?.let { failure ->
@@ -714,17 +798,33 @@ class FieldReadingRepository(
 
     private suspend fun queueSyncEvent(branchId: Long, eventType: String, status: String, summary: SyncSummary, errorCode: String? = null, errorMessage: String? = null) {
         dao.insertPendingSyncEvent(PendingSyncEventEntity(branchId = branchId, eventType = eventType, status = status, syncedCount = summary.synced, retryableCount = summary.retryable, needsReviewCount = summary.needsReview, errorCode = errorCode, errorMessage = errorMessage?.take(1500)))
-        runCatching { flushPendingSyncEvents() }
+        flushPendingSyncEventsBestEffort()
+    }
+
+    private suspend fun flushPendingSyncEventsBestEffort() {
+        try {
+            flushPendingSyncEvents()
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (failure: Exception) {
+            // Authorization changes must reach the whole-batch quarantine path,
+            // even when the event is the last upload in this sync cycle.
+            if (failure is HttpException &&
+                OfflineSyncPolicy.mustAbortBatchAndQuarantine(failure.code())) throw failure
+            // The durable local event remains available for a later replay.
+        }
     }
 
     private suspend fun flushPendingSyncEvents() {
         dao.getPendingSyncEvents().forEach { event ->
-            api.createSyncEvent(MobileSyncEventRequest(event.eventKey, event.branchId, event.eventType, event.status, event.syncedCount, event.retryableCount, event.needsReviewCount, event.errorCode, event.errorMessage, BuildConfig.VERSION_NAME, deviceLabel(), epochToUtc(event.createdAt)))
+            val response = api.createSyncEvent(MobileSyncEventRequest(event.eventKey, event.branchId, event.eventType, event.status, event.syncedCount, event.retryableCount, event.needsReviewCount, event.errorCode, event.errorMessage, BuildConfig.VERSION_NAME, deviceLabel(), epochToUtc(event.createdAt)))
+            // A transport success without a persisted event identity is not
+            // an acknowledgement. Retain the original event key and payload.
+            check(response.id > 0) { "لم يتأكد حفظ سجل المزامنة؛ ستعاد المحاولة بنفس معرف الحدث." }
             dao.deletePendingSyncEvent(event.localId)
         }
     }
 
-    private fun currentDateTime(): String = SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.US).format(Date())
 
     private fun loadImagePayload(path: String): Pair<String, String>? {
         val file = File(path)
@@ -738,8 +838,15 @@ class FieldReadingRepository(
     }
 
     private fun localDateToUtc(value: String): String {
-        val parsed = SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.US).parse(value) ?: Date()
-        return SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSS'Z'", Locale.US).apply { timeZone = TimeZone.getTimeZone("UTC") }.format(parsed)
+        val formatter = SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.US).apply { isLenient = false }
+        val position = ParsePosition(0)
+        val parsed = formatter.parse(value, position)
+        // Do not normalize impossible dates, accept trailing text, or invent
+        // an instant for an invalid legacy record. Preserve it for review.
+        if (parsed == null || position.index != value.length || formatter.format(parsed) != value) {
+            throw PermanentSyncException("تاريخ القراءة المحلية غير صالح، تحتاج القراءة إلى مراجعة الفني.")
+        }
+        return epochToUtc(parsed.time)
     }
 
     private fun epochToUtc(value: Long): String = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSS'Z'", Locale.US).apply { timeZone = TimeZone.getTimeZone("UTC") }.format(Date(value))

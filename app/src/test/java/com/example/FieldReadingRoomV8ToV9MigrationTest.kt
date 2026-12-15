@@ -94,14 +94,14 @@ class FieldReadingRoomV8ToV9MigrationTest {
         }
     }
 
-    private fun openV9() = Room.databaseBuilder(
+    private fun openV10() = Room.databaseBuilder(
         context, FieldReadingDatabase::class.java, databaseName
-    ).addMigrations(FieldReadingDatabase.MIGRATION_8_9)
+    ).addMigrations(FieldReadingDatabase.MIGRATION_8_9, FieldReadingDatabase.MIGRATION_9_10)
         .allowMainThreadQueries().build().also { opened = it }
 
     @Test fun v8OfflineRowsKeysAndCycleFieldsSurviveMigrationAndReopen() = runBlocking {
         createV8File()
-        val db = openV9()
+        val db = openV10()
         val dao = db.dao() // Opens and validates the upgraded Room database.
         val subscriber = requireNotNull(dao.getSubscriberById("15"))
         assertEquals("Legacy subscriber", subscriber.name)
@@ -115,6 +115,7 @@ class FieldReadingRoomV8ToV9MigrationTest {
             assertEquals("101.25", reading.readingValueText)
             assertEquals("cycle-legacy", reading.readingCycleKey)
             assertEquals(2, reading.retryCount)
+            assertNull("legacy rows must retain original payload until first upload", reading.readingAtUtc)
         }
         assertEquals("payment-original-key",
             dao.getPendingPaymentsWithStatus("pending").single().clientReferenceId)
@@ -124,7 +125,7 @@ class FieldReadingRoomV8ToV9MigrationTest {
 
         db.close()
         opened = null
-        val reopened = openV9()
+        val reopened = openV10()
         val roundTrip = reopened.dao()
         assertEquals(5, listOf("pending", "syncing", "retryable", "needs_review", "synced")
             .sumOf { roundTrip.getPendingReadingsWithStatus(it).size })
@@ -140,6 +141,13 @@ class FieldReadingRoomV8ToV9MigrationTest {
             .sumOf { roundTrip.getPendingReadingsWithStatus(it).size })
         assertEquals(1, roundTrip.outstandingPaymentCount())
         assertEquals(1, roundTrip.outstandingEventCount())
+
+        // A legacy row is interpreted once and stored before any network retry.
+        val pending = roundTrip.getPendingReadingsWithStatus("pending").single()
+        val canonical = "2026-11-02T10:00:00.000Z"
+        assertEquals(canonical, roundTrip.getOrPinReadingAtUtc(pending.localId, canonical))
+        assertEquals(canonical, roundTrip.getOrPinReadingAtUtc(pending.localId, "2026-11-02T12:00:00.000Z"))
+        assertEquals("original-key-pending", roundTrip.getPendingReadingsWithStatus("pending").single().clientReferenceId)
     }
 
     @Test fun rejectedMigrationRollsBackAndLeavesOriginalV8OutboxForRetry() = runBlocking {
@@ -171,7 +179,7 @@ class FieldReadingRoomV8ToV9MigrationTest {
             legacy.close()
         }
 
-        val recovered = openV9()
+        val recovered = openV10()
         assertEquals(5, listOf("pending", "syncing", "retryable", "needs_review", "synced")
             .sumOf { recovered.dao().getPendingReadingsWithStatus(it).size })
         assertEquals("payment-original-key",
