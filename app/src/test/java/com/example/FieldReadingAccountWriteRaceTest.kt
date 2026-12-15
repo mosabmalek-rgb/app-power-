@@ -96,7 +96,9 @@ class FieldReadingAccountWriteRaceTest {
         val current = CycleDateRange(ReadingCycleType.MONTHLY, start, end, "test", "test", cycleKey = "cycle-current")
         prefs.edit().putString("server_cycle_key", "cycle-current")
             .putLong("server_cycle_start", start).putLong("server_cycle_end", end)
-            .putString("reading_cycle_type", "MONTHLY").commit()
+            .putString("reading_cycle_type", "MONTHLY")
+            .putString("server_cycle_scope", scope).putString("server_cycle_type", "MONTHLY")
+            .putString("server_cycle_timezone", "Asia/Gaza").commit()
         val row = SubscriberEntity(
             id = "15", refNumber = "S15", name = "Local", phone = "", address = "",
             branchId = "7", lastReading = 5.0, lastReadingDate = "", balance = 0.0,
@@ -140,7 +142,9 @@ class FieldReadingAccountWriteRaceTest {
         val current = CycleDateRange(ReadingCycleType.MONTHLY, start, end, "test", "test", cycleKey = "cycle-current")
         prefs.edit().putString("server_cycle_key", "cycle-current")
             .putLong("server_cycle_start", start).putLong("server_cycle_end", end)
-            .putString("reading_cycle_type", "MONTHLY").commit()
+            .putString("reading_cycle_type", "MONTHLY")
+            .putString("server_cycle_scope", scope).putString("server_cycle_type", "MONTHLY")
+            .putString("server_cycle_timezone", "Asia/Gaza").commit()
         val row = SubscriberEntity(
             id = "15", refNumber = "S15", name = "First", phone = "", address = "",
             branchId = "7", lastReading = 5.0, lastReadingDate = "", balance = 0.0,
@@ -182,7 +186,9 @@ class FieldReadingAccountWriteRaceTest {
         fun configureCycle() {
             prefs.edit().putString("server_cycle_key", "cycle-test")
                 .putLong("server_cycle_start", start).putLong("server_cycle_end", end)
-                .putString("reading_cycle_type", "MONTHLY").commit()
+                .putString("reading_cycle_type", "MONTHLY")
+            .putString("server_cycle_scope", scope).putString("server_cycle_type", "MONTHLY")
+            .putString("server_cycle_timezone", "Asia/Gaza").commit()
         }
         configureCycle()
         db.dao().insertSubscribers(listOf(SubscriberEntity(
