@@ -246,14 +246,23 @@ class FieldReadingRepository(
     }
 
     fun getSavedCycleRange(): com.example.data.CycleDateRange? {
-        val key = prefs.getString("server_cycle_key", null) ?: return null
-        val start = prefs.getLong("server_cycle_start", -1L)
-        val end = prefs.getLong("server_cycle_end", -1L)
-        val label = prefs.getString("server_cycle_label", key) ?: key
-        val zone = prefs.getString("server_cycle_timezone", "Asia/Gaza") ?: "Asia/Gaza"
+        val scope = currentCacheScope() ?: return null
+        if (subscriberCacheTrust.isQuarantined()) return null
+        // Read a single preference snapshot. Older unbound cycle ranges are
+        // not proof of the current account/branch and must be refreshed.
+        val snapshot = prefs.all
+        if (snapshot["server_cycle_scope"] != scope) return null
+        val key = snapshot["server_cycle_key"] as? String ?: return null
+        val start = snapshot["server_cycle_start"] as? Long ?: return null
+        val end = snapshot["server_cycle_end"] as? Long ?: return null
+        val label = snapshot["server_cycle_label"] as? String ?: key
+        val zone = snapshot["server_cycle_timezone"] as? String ?: return null
+        val typeName = snapshot["server_cycle_type"] as? String ?: return null
+        val type = runCatching { ReadingCycleType.valueOf(typeName) }.getOrNull() ?: return null
         if (key.isBlank() || key != key.trim() || start < 0L || end <= start) return null
         val validatedZone = com.example.data.ReadingCycleCalculator.canonicalTimeZone(zone) ?: return null
-        return com.example.data.CycleDateRange(getReadingCycleType(), start, end, label, label, validatedZone.id, key)
+        if (currentCacheScope() != scope || subscriberCacheTrust.isQuarantined()) return null
+        return com.example.data.CycleDateRange(type, start, end, label, label, validatedZone.id, key)
     }
 
     suspend fun refreshReadingCycleConfiguration(): Result<com.example.data.CycleDateRange> =
@@ -281,6 +290,8 @@ class FieldReadingRepository(
         prefs.edit().apply {
             putString("reading_cycle_type", type.name)
             putInt("reading_cycle_weekly_day", response.cycle.weeklyStartDay)
+            putString("server_cycle_scope", originalScope)
+            putString("server_cycle_type", type.name)
             putString("server_cycle_key", bounds.key)
             putLong("server_cycle_start", range.startMillis)
             putLong("server_cycle_end", range.endMillis)
