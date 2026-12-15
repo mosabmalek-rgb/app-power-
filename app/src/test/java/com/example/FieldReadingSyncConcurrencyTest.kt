@@ -961,7 +961,7 @@ class FieldReadingSyncConcurrencyTest {
         assertTrue(repo.refreshReadingCycleConfiguration().isSuccess)
         assertEquals("1:2:7", prefs.getString("server_cycle_scope", null))
         val cycle = requireNotNull(repo.getSavedCycleRange())
-        repo.setReadingCycleType(com.example.data.ReadingCycleType.DAILY)
+        repo.setReadingCycleType(com.example.data.ReadingCycleType.WEEKLY)
         assertEquals(cycle, repo.getSavedCycleRange())
         prefs.edit().putLong("active_branch_id", 8L).commit()
         assertNull(repo.getSavedCycleRange())
