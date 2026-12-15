@@ -68,6 +68,9 @@ class FieldReadingSyncConcurrencyTest {
     private val deltaCalls = AtomicInteger(0)
     private val seenUpload = CompletableDeferred<MobileReadingRequest>()
     private val heldAck = CompletableDeferred<MobileReadingResponse>()
+    private val seenCycleRequest = CompletableDeferred<Unit>()
+    private val releaseCycleResponse = CompletableDeferred<Unit>()
+    @Volatile private var holdCycleResponse = false
     @Volatile private var replyImmediatelyAfterFirst = false
     @Volatile private var scriptedReadingReply: ((MobileReadingRequest) -> MobileReadingResponse)? = null
     @Volatile private var failDelta = false
@@ -133,13 +136,26 @@ class FieldReadingSyncConcurrencyTest {
                     else -> user
                 }
             )
-            "getReadingCycle" -> MobileReadingCycleResponse(
-                MobileReadingCycleConfigDto("MONTHLY", 1, 1, "Asia/Gaza"),
-                MobileReadingCycleBoundsDto(
-                    "cycle-1", "2026-11-01T00:00:00Z",
-                    "2026-12-01T00:00:00Z", "November"
+            "getReadingCycle" -> {
+                val response = MobileReadingCycleResponse(
+                    MobileReadingCycleConfigDto("MONTHLY", 1, 1, "Asia/Gaza"),
+                    MobileReadingCycleBoundsDto(
+                        "cycle-1", "2026-11-01T00:00:00Z",
+                        "2026-12-01T00:00:00Z", "November"
+                    )
                 )
-            )
+                if (holdCycleResponse) {
+                    @Suppress("UNCHECKED_CAST")
+                    val continuation = args!!.last() as Continuation<MobileReadingCycleResponse>
+                    val waitForCycle: suspend () -> MobileReadingCycleResponse = {
+                        seenCycleRequest.complete(Unit)
+                        releaseCycleResponse.await()
+                        response
+                    }
+                    waitForCycle.startCoroutine(continuation)
+                    COROUTINE_SUSPENDED
+                } else response
+            }
             "getSubscribersDelta" -> {
                 if (legacyOnlyServer) {
                     throw HttpException(Response.error<Any>(
@@ -932,6 +948,20 @@ class FieldReadingSyncConcurrencyTest {
         assertEquals(operationKey,
             db.dao().getPendingReadingsWithStatus("pending").single().clientReferenceId)
         assertEquals(0, calls.get())
+    }
+
+    @Test fun revokedSessionCannotPersistDelayedReadingCycleResponse() = runBlocking {
+        authenticate()
+        seedPendingReading()
+        holdCycleResponse = true
+        val repo = repository(fakeApi())
+        val pending = async(start = CoroutineStart.UNDISPATCHED) { repo.refreshReadingCycleConfiguration() }
+        withTimeout(10000) { seenCycleRequest.await() }
+        assertTrue(MobileSessionStore(context).markSessionRevoked("fake-refresh"))
+        releaseCycleResponse.complete(Unit)
+        assertTrue(withTimeout(10000) { pending.await() }.isFailure)
+        assertNull(prefs.getString("server_cycle_key", null))
+        assertEquals(operationKey, db.dao().getPendingReadingsWithStatus("pending").single().clientReferenceId)
     }
 
     @Test fun legacyOnlyServerCompletesAtomicSnapshotAndPreservesOfflineOutbox() = runBlocking {
