@@ -896,6 +896,44 @@ class FieldReadingSyncConcurrencyTest {
         assertEquals(0, calls.get())
     }
 
+    @Test fun serverSessionRevocationHidesActiveCacheButStaleRevocationPreservesIt() = runBlocking {
+        authenticate()
+        seedPendingReading()
+        db.dao().insertSubscribers(listOf(SubscriberEntity(
+            id = "15", refNumber = "S15", name = "Cached subscriber",
+            phone = "", address = "", branchId = "7", lastReading = 5.0,
+            lastReadingDate = "", balance = 0.0
+        )))
+        val ui = repository(fakeApi())
+        assertEquals(1, withTimeout(10000) { ui.subscribersFlow.first { it.isNotEmpty() } }.size)
+        val hidden = async(start = CoroutineStart.UNDISPATCHED) {
+            ui.subscribersFlow.first { it.isEmpty() }
+        }
+        val hiddenReadings = async(start = CoroutineStart.UNDISPATCHED) {
+            ui.pendingReadingsFlow.first { it.isEmpty() }
+        }
+        val hiddenDetails = async(start = CoroutineStart.UNDISPATCHED) {
+            ui.getSubscriberFlow("15").first { it == null }
+        }
+        // Separate store simulates the HTTP authenticator, not a UI logout.
+        val authenticatorStore = MobileSessionStore(context)
+        assertFalse(authenticatorStore.markSessionRevoked("stale-refresh-token"))
+        assertTrue(store.isLoggedIn())
+        assertEquals(1, ui.subscribersFlow.first().size)
+        assertFalse(hidden.isCompleted)
+        assertTrue(authenticatorStore.markSessionRevoked("fake-refresh"))
+        withTimeout(10000) {
+            hidden.await()
+            hiddenReadings.await()
+            hiddenDetails.await()
+        }
+        assertFalse(store.isLoggedIn())
+        assertEquals("Cached subscriber", db.dao().getSubscriberById("15")?.name)
+        assertEquals(operationKey,
+            db.dao().getPendingReadingsWithStatus("pending").single().clientReferenceId)
+        assertEquals(0, calls.get())
+    }
+
     @Test fun legacyOnlyServerCompletesAtomicSnapshotAndPreservesOfflineOutbox() = runBlocking {
         authenticate()
         seedPendingReading()
